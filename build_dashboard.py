@@ -17,12 +17,13 @@ CACHE_DAYS_INDUSTRY = 260
 CACHE_DAYS_ETF = 30
 
 INDEX_COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
-INDUSTRY_COLS = ["date", "close", "amount", "turnover"]
+INDUSTRY_COLS = ["date", "close", "amount", "volume"]
 ETF_COLS = ["date", "close", "amount"]
 
 CN_TO_EN = {
     "日期": "date", "开盘": "open", "收盘": "close", "最高": "high",
     "最低": "low", "成交量": "volume", "成交额": "amount", "换手率": "turnover",
+    "开盘价": "open", "收盘价": "close", "最高价": "high", "最低价": "low",
     "date": "date", "open": "open", "close": "close", "high": "high",
     "low": "low", "volume": "volume", "amount": "amount",
 }
@@ -218,7 +219,7 @@ def get_index_df(code: str, cache: dict, snapshot: dict | None = None, ref_date:
 
 
 def get_industry_df(name: str, cache: dict, ref_date: str | None = None):
-    """行业日线: 东财增量(带重试) -> 缓存。返回 (DataFrame, stale)。"""
+    """行业日线(同花顺行业指数): 同花顺增量(带重试) -> 缓存。返回 (DataFrame, stale)。"""
     key = f"industry:{name}"
     entry = cache["series"].setdefault(key, {"kind": "industry", "rows": []})
     rows = sorted(entry.get("rows", []), key=lambda r: r["date"])
@@ -230,26 +231,26 @@ def get_industry_df(name: str, cache: dict, ref_date: str | None = None):
             start = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date() + timedelta(days=1)
             sd, ed = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
             new_rows = [r for r in _try_sources([
-                (ak.stock_board_industry_hist_em, {"symbol": name, "period": "日k", "start_date": sd, "end_date": ed, "adjust": ""}),
+                (ak.stock_board_industry_index_ths, {"symbol": name, "start_date": sd, "end_date": ed}),
             ], INDUSTRY_COLS, f"行业 {name} 增量") if r["date"] > rows[-1]["date"]]
             if new_rows:
                 rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_INDUSTRY:]
         stale = rows[-1]["date"] < ref
         entry["rows"] = rows[-CACHE_DAYS_INDUSTRY:]
         df = rows_to_df(entry["rows"], INDUSTRY_COLS)
-        df = df.rename(columns={"date": "日期", "amount": "成交额", "turnover": "换手率"})
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "volume": "成交量"})
         df["date"] = df["日期"]
         return df, stale
     start = (today - timedelta(days=400)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
     rows = _try_sources([
-        (ak.stock_board_industry_hist_em, {"symbol": name, "period": "日k", "start_date": start, "end_date": end, "adjust": ""}),
+        (ak.stock_board_industry_index_ths, {"symbol": name, "start_date": start, "end_date": end}),
     ], INDUSTRY_COLS, f"行业 {name} 全量")
     rows = rows[-CACHE_DAYS_INDUSTRY:]
     if len(rows) >= 20:
         entry["rows"] = rows
         df = rows_to_df(rows, INDUSTRY_COLS)
-        df = df.rename(columns={"date": "日期", "amount": "成交额", "turnover": "换手率"})
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "volume": "成交量"})
         df["date"] = df["日期"]
         return df, False
     return None, True
@@ -453,8 +454,8 @@ def fetch_market_data():
     print("[INFO] 正在拉取行业板块数据...")
     industry_rows = []
     try:
-        ind_spot = fetch_with_retry(ak.stock_board_industry_name_em)
-        spot_map = {row["板块名称"]: row for _, row in ind_spot.iterrows()}
+        ind_spot = fetch_with_retry(ak.stock_board_industry_name_ths)
+        spot_map = {row["name"]: row for _, row in ind_spot.iterrows()}
         industry_names = list(spot_map.keys())
         print(f"[INFO] 行业现货列表共 {len(industry_names)} 个板块")
     except Exception as e:
@@ -476,18 +477,16 @@ def fetch_market_data():
             amt_ratio_now = round(float(m["amt_ratio"].iloc[-1]), 2)
             amt_rank = calc_percentile(m["amt_ratio"], 250)
             amt_rank_prev = calc_percentile(m["amt_ratio"].iloc[:-1], 250)
-            turn_rank = calc_percentile(m["换手率"], 250)
-            turn_rank_prev = calc_percentile(m["换手率"].iloc[:-1], 250)
+            # 同花顺行业指数无换手率, 活跃度改用成交量相对 20 日均量的分位, 与宽基指数口径一致
+            m["vol_proxy"] = m["成交量"] / m["成交量"].rolling(20).mean()
+            turn_rank = calc_percentile(m["vol_proxy"], 250)
+            turn_rank_prev = calc_percentile(m["vol_proxy"].iloc[:-1], 250)
             crowding = round(0.6 * amt_rank + 0.4 * turn_rank, 1)
             crowding_prev = round(0.6 * amt_rank_prev + 0.4 * turn_rank_prev, 1)
             crowding_diff = round(crowding - crowding_prev, 1)
             level_text, level_cls = get_crowding_level(crowding)
-            if row is not None:
-                pct_chg = round(float(row["涨跌幅"]), 2)
-                turnover = round(float(row["换手率"]), 2)
-            else:
-                pct_chg = round((float(m["close"].iloc[-1]) / float(m["close"].iloc[-2]) - 1) * 100, 2)
-                turnover = round(float(m["换手率"].iloc[-1]), 2)
+            # 同花顺名单无现货涨跌幅, 一律用收盘价计算
+            pct_chg = round((float(m["close"].iloc[-1]) / float(m["close"].iloc[-2]) - 1) * 100, 2)
             signals = []
             if crowding >= 85:
                 signals.append("拥挤过热")
@@ -507,7 +506,6 @@ def fetch_market_data():
                 "level_cls": level_cls,
                 "close": round(float(m["close"].iloc[-1]), 2) if "close" in m.columns else 0.0,
                 "pct_chg": pct_chg,
-                "turnover": turnover,
                 "amt_ratio": amt_ratio_now,
                 "amt_rank": amt_rank,
                 "rank_diff": round(amt_rank - amt_rank_prev, 1),
@@ -716,15 +714,15 @@ tr:hover {{ background: #f9fafb;}}
 <div class="grid-3">
 <div class="card">
 <h3>成交额占比最高 TOP3（视角 A · 资金扎堆）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_ratio"]}%</b></div>' for r in top_amt) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_ratio"]}%</b></div>' for r in top_amt) or '<div class="sub-text">行业数据暂不可用（数据源限流，恢复后自动补全）</div>'}
 </div>
 <div class="card">
 <h3>近一年分位数最高 TOP3（视角 B · 拥挤过热）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_high) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_high) or '<div class="sub-text">行业数据暂不可用（数据源限流，恢复后自动补全）</div>'}
 </div>
 <div class="card">
 <h3>近一年分位数最低 TOP3（视角 C · 冰点潜伏）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_low) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_low) or '<div class="sub-text">行业数据暂不可用（数据源限流，恢复后自动补全）</div>'}
 </div>
 </div>
 <div class="section-title">三、核心宽基 ETF 资金动向（近 10 日趋势）</div>
