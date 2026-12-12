@@ -274,7 +274,7 @@ def get_etf_df(symbol: str, cache: dict, snapshot: dict | None = None, ref_date:
             start = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date() + timedelta(days=1)
             sd, ed = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
             new_rows = [r for r in _try_sources([
-                (ak.stock_zh_a_hist_tx, {"symbol": symbol, "period": "daily", "start_date": sd, "end_date": ed, "adjust": ""}),
+                (ak.stock_zh_a_hist_tx, {"symbol": _etf_full_code(symbol), "start_date": sd, "end_date": ed, "adjust": ""}),
                 (ak.fund_etf_hist_em, {"symbol": symbol, "period": "daily", "start_date": sd, "end_date": ed, "adjust": ""}),
             ], ETF_COLS, f"ETF {symbol} 增量") if r["date"] > rows[-1]["date"]]
             if new_rows:
@@ -287,7 +287,7 @@ def get_etf_df(symbol: str, cache: dict, snapshot: dict | None = None, ref_date:
     start = (today - timedelta(days=60)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
     rows = _try_sources([
-        (ak.stock_zh_a_hist_tx, {"symbol": symbol, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+        (ak.stock_zh_a_hist_tx, {"symbol": _etf_full_code(symbol), "start_date": start, "end_date": end, "adjust": ""}),
         (ak.fund_etf_hist_em, {"symbol": symbol, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
     ], ETF_COLS, f"ETF {symbol} 全量")
     rows = rows[-CACHE_DAYS_ETF:]
@@ -499,6 +499,8 @@ def fetch_market_data():
                 signals.append("缓存兜底")
             industry_rows.append({
                 "name": b_name,
+                "category": "行业板块",
+                "amt_yi": round(float(m["成交额"].iloc[-1]) / 1e8, 1),
                 "crowding": crowding,
                 "crowding_diff": crowding_diff,
                 "level": level_text,
@@ -555,7 +557,10 @@ def fetch_market_data():
                 "amt": amt_1d,
                 "flow": total_flow,
                 "avg_flow": avg_flow,
+                "today": round(flows[-1], 2) if flows else 0.0,
+                "sum5": round(sum(flows[-5:]), 2) if flows else 0.0,
                 "spark": [round(float(c), 3) for c in closes],
+                "sparkline": [round(float(c), 3) for c in closes],
                 "stale": etf_stale,
             })
         except Exception as e:
@@ -568,8 +573,8 @@ def fetch_market_data():
         "total_amount": total_amt_latest,
         "total_amt_yi": round(total_amt_latest / 1e8, 1),
         "style": {
-            "value": val_100,
-            "growth": grw_100,
+            "value_100": val_100,
+            "growth_100": grw_100,
             "subs": style_subs,
             "verdict": style_verdict(val_100, grw_100),
         },
@@ -711,15 +716,15 @@ tr:hover {{ background: #f9fafb;}}
 <div class="grid-3">
 <div class="card">
 <h3>成交额占比最高 TOP3（视角 A · 资金扎堆）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_ratio"]}%</b></div>' for r in top_amt)}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_ratio"]}%</b></div>' for r in top_amt) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
 </div>
 <div class="card">
 <h3>近一年分位数最高 TOP3（视角 B · 拥挤过热）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_high)}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_high) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
 </div>
 <div class="card">
 <h3>近一年分位数最低 TOP3（视角 C · 冰点潜伏）</h3>
-{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_low)}
+{''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_low) or '<div class="sub-text">行业数据暂不可用（东财限流，恢复后自动补全）</div>'}
 </div>
 </div>
 <div class="section-title">三、核心宽基 ETF 资金动向（近 10 日趋势）</div>
@@ -806,8 +811,8 @@ function renderStyleSection() {{
 function renderETFs() {{
   const grid = document.getElementById('etf-grid');
   (RAW_DATA.etfs || []).forEach(item => {{
-    const cls = item.today >= 0 ? 'pos' : 'neg';
-    const sign = item.today >= 0 ? '+' : '';
+    const cls = (item.today ?? 0) >= 0 ? 'pos' : 'neg';
+    const sign = (item.today ?? 0) >= 0 ? '+' : '';
     const pts = item.sparkline || [];
     const min = pts.length ? Math.min(...pts) : 0;
     const max = pts.length ? Math.max(...pts) : 1;
@@ -815,14 +820,14 @@ function renderETFs() {{
     const poly = pts.length > 1
       ? pts.map((v, i) => `${{(i/(pts.length-1))*120}},${{28 - ((v-min)/range)*24}}`).join(' ')
       : '0,14 120,14';
-    const stroke = item.today >= 0 ? '#d92d20' : '#079455';
+    const stroke = (item.today ?? 0) >= 0 ? '#d92d20' : '#079455';
     grid.innerHTML += `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <b>${{item.name}}</b>
-          <span class="sub-text">5日 ${{item.sum5 >= 0 ? '+' : ''}}${{item.sum5}}亿</span>
+          <span class="sub-text">5日 ${{(item.sum5 ?? 0) >= 0 ? '+' : ''}}${{item.sum5 ?? 0}}亿</span>
         </div>
-        <div class="etf-val ${{cls}}">${{sign}}${{item.today}} <span style="font-size:12px;font-weight:400;">亿</span></div>
+        <div class="etf-val ${{cls}}">${{sign}}${{item.today ?? 0}} <span style="font-size:12px;font-weight:400;">亿</span></div>
         <svg width="100%" height="32" viewBox="0 0 120 32" preserveAspectRatio="none">
           <polyline fill="none" stroke="${{stroke}}" stroke-width="2" points="${{poly}}" />
         </svg>
@@ -860,7 +865,7 @@ function renderRows(rows) {{
       </tr>`;
   }});
 }}
-let allRows = [...(RAW_DATA.indices || []), ...(RAW_DATA.industries || [])];
+let allRows = [...(RAW_DATA.broad_indices || []), ...(RAW_DATA.industries || [])];
 let sortAsc = false;
 function filterTable() {{
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
