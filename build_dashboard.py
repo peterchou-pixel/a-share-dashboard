@@ -7,7 +7,7 @@ import webbrowser
 import requests
 import pandas as pd
 import akshare as ak
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
@@ -123,6 +123,7 @@ def fetch_sina_snapshot(codes):
                 rows[code] = {
                     "date": parts[30].strip(),
                     "open": float(parts[1]),
+                    "prev_close": float(parts[2]),
                     "close": float(parts[3]),
                     "high": float(parts[4]),
                     "low": float(parts[5]),
@@ -855,11 +856,17 @@ def fetch_market_data():
         subs = {"date": latest_date, "n_etfs": 0, "total_today_yi": 0.0, "total_5d_yi": 0.0,
                 "avg_5d_yi": 0.0, "strongest": None, "weakest": None, "items": []}
 
+    print("[INFO] 正在组装盘中快照...")
+    live_snapshot = build_live_snapshot(snapshot, spot_map, sw_level1)
+    if live_snapshot is None:
+        print("[WARN] 盘中快照组装失败 (新浪快照缺失)")
+
     save_cache(cache)
     return {
         "date": latest_date,
         "total_amount": total_amt_latest,
         "total_amt_yi": round(total_amt_latest / 1e8, 1),
+        "snapshot": live_snapshot,
         "style": {
             "value_100": val_100,
             "growth_100": grw_100,
@@ -935,11 +942,140 @@ def send_mobile_notification(summary_text: str):
         print("[INFO] \u672a\u68c0\u6d4b\u5230\u63a8\u9001\u73af\u5883\u53d8\u91cf\uff0c\u5df2\u8df3\u8fc7\u624b\u673a\u63a8\u9001\u3002")
 
 
+# ---- 盘中快照 (实时价格, 每 5 分钟由 GitHub Actions 刷新) ----
+# 申万一级无新浪/腾讯实时接口 (实测 s_sh801010 / sh801010 均为空),
+# 故快照只能走服务端: 新浪快照 (宽基) + 申万现货 (一级, swsresearch, runner 可达)。
+SNAPSHOT_BROAD_ORDER = [
+    ("上证指数", "sh000001"), ("深证成指", "sz399001"), ("沪深300", "sh000300"),
+    ("中证500", "sh000905"), ("中证1000", "sh000852"), ("中证800", "sh000906"),
+    ("创业板指", "sz399006"), ("科创50", "sh000688"), ("上证50", "sh000016"),
+    ("国证价值100", "sz399371"), ("国证成长100", "sz399370"),
+]
+BJ_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_now():
+    return datetime.now(BJ_TZ)
+
+
+def _trading_status(now=None):
+    """A 股交易状态 (北京时间): 交易中 / 午间休市 / 已收盘。"""
+    now = now or _beijing_now()
+    if now.weekday() >= 5:
+        return "已收盘"
+    t = now.hour * 60 + now.minute
+    if (9 * 60 + 30 <= t < 11 * 60 + 30) or (13 * 60 <= t < 15 * 60):
+        return "交易中"
+    if 11 * 60 + 30 <= t < 13 * 60:
+        return "午间休市"
+    return "已收盘"
+
+
+def _pct_chg(close, prev_close):
+    try:
+        if not prev_close:
+            return None
+        return round((float(close) / float(prev_close) - 1) * 100, 2)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def build_live_snapshot(snapshot, spot_map, sw_level1):
+    """由新浪快照 (宽基) + 申万现货 (一级) 组装盘中快照。拉不到宽基返回 None (不覆盖旧快照)。
+    snapshot: fetch_sina_snapshot 的返回值; spot_map: fetch_sw_spot 的返回值;
+    sw_level1: [(code, name)] 申万一级官方顺序。"""
+    if not snapshot:
+        return None
+    now = _beijing_now()
+    data_date = max((r["date"] for r in snapshot.values()), default=None)
+    if not data_date:
+        return None
+    broad = []
+    for name, code in SNAPSHOT_BROAD_ORDER:
+        r = snapshot.get(code)
+        if not r:
+            continue
+        broad.append({
+            "name": name, "code": code,
+            "price": round(float(r["close"]), 2),
+            "pct_chg": _pct_chg(r["close"], r.get("prev_close")),
+            "amt_yi": round(float(r["amount"]) / 1e8, 1),
+        })
+    if not broad:
+        return None
+    sw_l1 = []
+    for code, name in (sw_level1 or []):
+        s = (spot_map or {}).get(code)
+        if not s:
+            continue
+        sw_l1.append({
+            "name": name, "code": code,
+            "price": round(float(s["close"]), 2),
+            "pct_chg": _pct_chg(s["close"], s.get("prev_close")),
+            "amt_yi": round(float(s["amount"]), 1),  # 申万现货成交额已为亿元
+        })
+    sw_l1.sort(key=lambda x: (x["pct_chg"] is None, -(x["pct_chg"] or 0)))
+    sh = snapshot.get("sh000001") or {}
+    sz = snapshot.get("sz399001") or {}
+    total_amt_yi = round((float(sh.get("amount") or 0) + float(sz.get("amount") or 0)) / 1e8, 1)
+    return {
+        "updated_at": now.strftime("%Y-%m-%d %H:%M"),
+        "data_date": data_date,
+        "status": _trading_status(now),
+        "trading": _trading_status(now) == "交易中",
+        "total_amt_yi": total_amt_yi,
+        "broad": broad,
+        "sw_l1": sw_l1,
+    }
+
+
+def render_snapshot_section(snapshot):
+    """盘中快照 HTML 片段 (含起止标记, 供 snapshot_intraday.py 原地替换)。"""
+    if not snapshot:
+        inner = '<div class="card"><div class="sub-text">盘中快照暂不可用（行情源未返回，稍后自动恢复）</div></div>'
+        return "<!-- SNAPSHOT-START -->\n" + inner + "\n<!-- SNAPSHOT-END -->"
+
+    def _chg_cell(pct):
+        if pct is None:
+            return '<span class="sub-text">-</span>'
+        cls = "pos" if pct >= 0 else "neg"
+        return f'<span class="{cls}">{pct:+.2f}%</span>'
+
+    broad_rows = "".join(
+        f'<tr><td><b>{b["name"]}</b></td><td>{b["price"]}</td><td>{_chg_cell(b["pct_chg"])}</td><td>{b["amt_yi"]}</td></tr>'
+        for b in snapshot["broad"]
+    )
+    if snapshot["sw_l1"]:
+        sw_rows = "".join(
+            f'<tr><td><b>{r["name"]}</b></td><td>{r["price"]}</td><td>{_chg_cell(r["pct_chg"])}</td><td>{r["amt_yi"]}</td></tr>'
+            for r in snapshot["sw_l1"]
+        )
+    else:
+        sw_rows = '<tr><td colspan="4" style="text-align:center;color:#86909c;">申万现货暂不可用，稍后自动恢复</td></tr>'
+    inner = f'''<div class="snap-head">
+<span class="meta-line">快照时间 <b>{snapshot["updated_at"]}</b> · {snapshot["status"]} · 行情日期 {snapshot["data_date"]} · 两市成交额 <b>{snapshot["total_amt_yi"]} 亿</b>（截至快照）</span>
+<button class="refresh-btn" onclick="location.reload()">刷新</button>
+</div>
+<div class="grid-2">
+<div class="card"><h3>宽基指数（实时）</h3>
+<table class="snap-table"><thead><tr><th>指数</th><th>最新价</th><th>涨跌幅</th><th>成交额(亿)</th></tr></thead><tbody>{broad_rows}</tbody></table>
+</div>
+<div class="card"><h3>申万一级（实时 · 按涨跌幅排序）</h3>
+<table class="snap-table"><thead><tr><th>行业</th><th>最新价</th><th>涨跌幅</th><th>成交额(亿)</th></tr></thead><tbody>{sw_rows}</tbody></table>
+</div>
+</div>
+<div class="sub-text" style="margin-top:8px;">仅供盘中参考：价格与成交额为实时快照；拥挤度分位与申购仍以收盘数据为准。交易时段本页每 5 分钟自动刷新。</div>'''
+    return "<!-- SNAPSHOT-START -->\n" + inner + "\n<!-- SNAPSHOT-END -->"
+
+
 def render_html(data: dict, output_path: str = "index.html"):
     ind_list = data["industries"]
     top_amt = sorted(ind_list, key=lambda x: x["amt_ratio"], reverse=True)[:3]
     top_high = sorted(ind_list, key=lambda x: x["amt_rank"], reverse=True)[:3]
     top_low = sorted(ind_list, key=lambda x: x["amt_rank"])[:3]
+    # 快照不进 RAW_DATA (它是服务端渲染的 HTML 片段, JS 不读它; 否则每日构建的旧快照会与
+    # 5 分钟刷新的新快照并存, 造成混淆)
+    js_data = {k: v for k, v in data.items() if k != "snapshot"}
 
     html_content = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -994,6 +1130,13 @@ tr:hover {{ background: #f9fafb;}}
 .tag-mild-cold {{ background: #e8ffea; color: #009a29;}}
 .tag-cold {{ background: #e8fffb; color: #0fc6c2;}}
 .sig-pill {{ border: 1px solid #ffa39e; color: #cf1322; background: #fff1f0; padding: 1px 6px; border-radius: 8px; font-size: 11px; margin-left: 4px;}}
+.snap-head {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; background: #fff; border: 1px solid #eaecf0; border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; font-size: 13px;}}
+.snap-head .meta-line {{ color: #4e5969;}}
+button.refresh-btn {{ padding: 6px 14px; border: 1px solid #165dff; color: #165dff; background: #fff; border-radius: 6px; font-size: 13px; cursor: pointer;}}
+.snap-table {{ width: 100%; border-collapse: collapse; font-size: 13px; text-align: right;}}
+.snap-table th, .snap-table td {{ padding: 6px 8px; border-bottom: 1px dashed #f2f3f5; white-space: nowrap;}}
+.snap-table th {{ background: #f8f9fb; color: #4e5969; font-weight: 600;}}
+.snap-table td:first-child, .snap-table th:first-child {{ text-align: left;}}
 </style>
 </head>
 <body>
@@ -1002,6 +1145,8 @@ tr:hover {{ background: #f9fafb;}}
 <h1>A股每日拥挤度、风格对照与资金看板</h1>
 <div class="meta">数据截止：{data['date']} 收盘 ｜ 两市成交额：{data['total_amt_yi']} 亿 ｜ 公式：60% 占比分位 + 40% 活跃度分位</div>
 </div>
+<div class="section-title">盘中快照（实时价格 · 每 5 分钟更新）</div>
+{render_snapshot_section(data.get("snapshot"))}
 <div class="section-title">一、风格指数参照（国证价值100 vs 国证成长100）</div>
 <div class="grid-2" id="style-section"></div>
 <div class="section-title">二、核心榜单（行业资金扎堆与分位极值）</div>
@@ -1056,7 +1201,7 @@ tr:hover {{ background: #f9fafb;}}
 <div class="sub-text" style="margin-top:8px;">默认按申万一级行业官方顺序排列，组内按拥挤度降序 ｜ 层级视图：点击一级行展开/收起二级行业 ｜ 申万口径：申万宏源官网指数 + 乐咕乐股分类</div>
 </div>
 <script>
-const RAW_DATA = {json.dumps(data, ensure_ascii=False)};
+const RAW_DATA = {json.dumps(js_data, ensure_ascii=False)};
 function heatColor(pct) {{
   const hue = Math.round((100 - Math.min(100, Math.max(0, pct))) * 1.2);
   return `hsl(${{hue}}, 78%, 62%)`;
@@ -1273,6 +1418,18 @@ function sortTable(colIdx) {{
 renderStyleSection();
 renderSubs();
 renderSWTable();
+// 盘中快照: 交易时段 (北京时间) 每 5 分钟自动刷新本页; 非交易时段不刷新
+(function autoReloadSnapshot() {{
+  try {{
+    const parts = new Intl.DateTimeFormat('en-US', {{timeZone: 'Asia/Shanghai', weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false}}).formatToParts(new Date());
+    const get = t => parts.find(p => p.type === t).value;
+    const wd = get('weekday');
+    const mins = parseInt(get('hour'), 10) * 60 + parseInt(get('minute'), 10);
+    const isWeekday = !['Sat', 'Sun'].includes(wd);
+    const inSession = (mins >= 570 && mins < 690) || (mins >= 780 && mins < 900);
+    if (isWeekday && inSession) setTimeout(() => location.reload(), 300000);
+  }} catch (e) {{ /* 不自动刷新, 用户可点刷新按钮 */ }}
+}})();
 </script>
 </body>
 </html>"""
