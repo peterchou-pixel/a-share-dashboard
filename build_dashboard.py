@@ -354,7 +354,11 @@ def fetch_sw_level2():
 
 def fetch_sw_spot():
     """申万现货: 一级 + 二级各一次调用, 返回 {code: {close, amount, volume, prev_close}}。
-    用于每日增量 (index_hist_sw 无日期范围参数, 不能只拉最新一天)。失败返回 {}。"""
+    用于每日增量 (index_hist_sw 无日期范围参数, 不能只拉最新一天)。
+    单位注意 (2026-12-13 线上实测 + 现货接口原文核对): 现货接口 (current/) 的成交额原始单位为万元、
+    成交量原始单位为万股, 与历史接口 (trend/, bargainsum 为亿元、bargainamount 为亿股) 不同,
+    这里统一换算为亿元/亿股再返回。实测: 食品饮料 l5=53749.36 万元 (537.49亿)、l11=2827.71 万股 (28.28亿股)。
+    漏换算会导致快照成交额大 100 倍, 且周一现货增量行会污染历史分位。失败返回 {}。"""
     out = {}
     for level in ("一级行业", "二级行业"):
         try:
@@ -369,8 +373,8 @@ def fetch_sw_spot():
             try:
                 out[code] = {
                     "close": float(r["最新价"]),
-                    "amount": float(r["成交额"]),
-                    "volume": float(r["成交量"]),
+                    "amount": float(r["成交额"]) / 100.0,  # 现货原始单位为万元, 换算为亿元
+                    "volume": float(r["成交量"]) / 100.0,  # 现货原始单位为万股, 换算为亿股
                     "prev_close": float(r["昨收盘"]),
                 }
             except (KeyError, TypeError, ValueError):
@@ -757,6 +761,7 @@ def fetch_market_data():
             return None
         # 申万成交额单位为亿元 (bargainsum; 31 个一级合计约等于两市成交额已验证),
         # 两市 total_amount 单位为元, 故 amt_ratio 须先把亿元换算成元; amt_yi 即为亿元数本身。
+        # 现货 (spot) 的 amount/volume 已在 fetch_sw_spot 里由万元/万股换算为亿元/亿股, 与历史口径一致。
         m["amt_ratio"] = m["成交额"] * 1e8 / m["total_amount"] * 100
         amt_ratio_now = round(float(m["amt_ratio"].iloc[-1]), 2)
         amt_rank = calc_percentile(m["amt_ratio"], 250)
