@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import json
@@ -99,142 +100,203 @@ def rows_to_df(rows, cols):
     return pd.DataFrame(rows, columns=cols)
 
 
-def get_index_df(code: str, cache: dict):
-    """指数日线: 有缓存时仅增量拉取最新交易日, 失败则回退缓存。返回 (DataFrame, stale)。"""
+def fetch_sina_snapshot(codes):
+    """新浪实时快照: 一次请求批量拿多个指数/ETF 的当日行情。返回 {code: row}，失败返回 {}。"""
+    if not codes:
+        return {}
+    url = "https://hq.sinajs.cn/list=" + ",".join(codes)
+    try:
+        resp = fetch_with_retry(requests.get, url, headers={"Referer": "https://finance.sina.com.cn/"}, timeout=20)
+        resp.encoding = "gbk"
+        rows = {}
+        for line in resp.text.strip().split("\n"):
+            m = re.search(r'var hq_str_([a-z]{2}\d{6})="([^"]*)";', line)
+            if not m:
+                continue
+            code, payload = m.group(1), m.group(2)
+            parts = payload.split(",")
+            if len(parts) < 31:
+                continue
+            try:
+                rows[code] = {
+                    "date": parts[30].strip(),
+                    "open": float(parts[1]),
+                    "close": float(parts[3]),
+                    "high": float(parts[4]),
+                    "low": float(parts[5]),
+                    "volume": float(parts[8]),
+                    "amount": float(parts[9]),
+                }
+            except (ValueError, IndexError):
+                continue
+        print(f"[INFO] 新浪快照获取 {len(rows)}/{len(codes)} 个标的")
+        return rows
+    except Exception as e:
+        print(f"[WARN] 新浪快照获取失败: {e}")
+        return {}
+
+
+def _try_sources(chain, cols, label):
+    """按顺序尝试多个数据源, 返回 rows 或 []。chain: [(fn, kwargs), ...]。"""
+    for fn, kwargs in chain:
+        try:
+            df = fetch_with_retry(fn, **kwargs)
+        except Exception as e:
+            print(f"[WARN] {label} {fn.__name__} 失败: {e}")
+            continue
+        if df is None or len(df) == 0:
+            print(f"[INFO] {label} {fn.__name__} 无新数据")
+            continue
+        try:
+            df = normalize_ohlcv(df, cols)
+        except Exception as e:
+            print(f"[WARN] {label} {fn.__name__} 数据校验失败: {e}")
+            continue
+        rows = df_to_rows(df, cols)
+        if rows:
+            print(f"[INFO] {label} {fn.__name__} 返回 {len(rows)} 行")
+            return rows
+    return []
+
+
+def _etf_full_code(symbol: str) -> str:
+    return "sh" + symbol if symbol.startswith("5") else "sz" + symbol
+
+
+def style_verdict(val, grw):
+    if not val or not grw:
+        return "风格对照数据暂缺"
+    diff = val["crowding"] - grw["crowding"]
+    if diff >= 10:
+        return f"价值风格明显更拥挤 ({val['crowding']} vs {grw['crowding']})"
+    if diff <= -10:
+        return f"成长风格明显更拥挤 ({grw['crowding']} vs {val['crowding']})"
+    if diff >= 5:
+        return f"价值风格略拥挤 ({val['crowding']} vs {grw['crowding']})"
+    if diff <= -5:
+        return f"成长风格略拥挤 ({grw['crowding']} vs {val['crowding']})"
+    return f"价值成长相对均衡 ({val['crowding']} vs {grw['crowding']})"
+
+
+def get_index_df(code: str, cache: dict, snapshot: dict | None = None, ref_date: str | None = None):
+    """指数日线: 新浪快照(当日) -> 腾讯增量 -> 东财增量 -> 缓存。返回 (DataFrame, stale)。"""
     key = f"index:{code}"
     entry = cache["series"].setdefault(key, {"kind": "index", "rows": []})
     rows = sorted(entry.get("rows", []), key=lambda r: r["date"])
     today = date.today()
-    stale = False
-    if rows:
-        last_date = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date()
-        start = last_date + timedelta(days=1)
-        if start <= today:
-            try:
-                df = fetch_with_retry(
-                    ak.index_zh_daily_em, symbol=code,
-                    start_date=start.strftime("%Y%m%d"), end_date=today.strftime("%Y%m%d"),
-                )
-                df = normalize_ohlcv(df, INDEX_COLS)
-                new_rows = [r for r in df_to_rows(df, INDEX_COLS) if r["date"] > rows[-1]["date"]]
-                if new_rows:
-                    rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_INDEX:]
-                    print(f"[INFO] 指数 {code} 增量更新 {len(new_rows)} 行, 缓存至 {rows[-1]['date']}")
-            except Exception as e:
-                print(f"[WARN] 指数 {code} 增量拉取失败, 使用缓存数据: {e}")
-                stale = True
-    if len(rows) < 20:
-        try:
-            start = (today - timedelta(days=400)).strftime("%Y%m%d")
-            df = fetch_with_retry(
-                ak.index_zh_daily_em, symbol=code,
-                start_date=start, end_date=today.strftime("%Y%m%d"),
-            )
-            df = normalize_ohlcv(df, INDEX_COLS)
-            rows = df_to_rows(df, INDEX_COLS)[-CACHE_DAYS_INDEX:]
-            print(f"[INFO] 指数 {code} 全量拉取 {len(rows)} 行")
-        except Exception as e:
-            print(f"[WARN] 指数 {code} 全量拉取失败: {e}")
-            if len(rows) >= 20:
-                stale = True
-            else:
-                return None, True
-    entry["rows"] = rows
-    return rows_to_df(rows, INDEX_COLS), stale
+    today_str = today.strftime("%Y-%m-%d")
+    ref = ref_date or today_str
+    if len(rows) >= 20:
+        snap = (snapshot or {}).get(code)
+        if snap and snap["date"] > rows[-1]["date"]:
+            rows.append({c: snap[c] for c in INDEX_COLS})
+            rows = sorted(rows, key=lambda r: r["date"])
+            print(f"[INFO] 指数 {code} 新浪快照更新至 {snap['date']}")
+        if rows[-1]["date"] < today_str:
+            start = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date() + timedelta(days=1)
+            sd, ed = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
+            new_rows = [r for r in _try_sources([
+                (ak.index_zh_daily_tx, {"symbol": code, "start_date": sd, "end_date": ed}),
+                (ak.index_zh_daily_em, {"symbol": code, "start_date": sd, "end_date": ed}),
+            ], INDEX_COLS, f"指数 {code} 增量") if r["date"] > rows[-1]["date"]]
+            if new_rows:
+                rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_INDEX:]
+        stale = rows[-1]["date"] < ref
+        entry["rows"] = rows[-CACHE_DAYS_INDEX:]
+        return rows_to_df(entry["rows"], INDEX_COLS), stale
+    start = (today - timedelta(days=400)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+    rows = _try_sources([
+        (ak.index_zh_daily_tx, {"symbol": code, "start_date": start, "end_date": end}),
+        (ak.index_zh_daily_em, {"symbol": code, "start_date": start, "end_date": end}),
+    ], INDEX_COLS, f"指数 {code} 全量")
+    rows = rows[-CACHE_DAYS_INDEX:]
+    if len(rows) >= 20:
+        entry["rows"] = rows
+        return rows_to_df(rows, INDEX_COLS), False
+    return None, True
 
 
-def get_industry_df(name: str, cache: dict):
-    """行业日线: 有缓存时仅增量拉取最新交易日, 失败则回退缓存。返回 (DataFrame, stale)。"""
+def get_industry_df(name: str, cache: dict, ref_date: str | None = None):
+    """行业日线: 东财增量(带重试) -> 缓存。返回 (DataFrame, stale)。"""
     key = f"industry:{name}"
     entry = cache["series"].setdefault(key, {"kind": "industry", "rows": []})
     rows = sorted(entry.get("rows", []), key=lambda r: r["date"])
     today = date.today()
-    stale = False
-    if rows:
-        last_date = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date()
-        start = last_date + timedelta(days=1)
-        if start <= today:
-            try:
-                hist = fetch_with_retry(
-                    ak.stock_board_industry_hist_em, symbol=name, period="日k",
-                    start_date=start.strftime("%Y%m%d"), end_date=today.strftime("%Y%m%d"), adjust="",
-                )
-                hist = normalize_ohlcv(hist, INDUSTRY_COLS)
-                new_rows = [r for r in df_to_rows(hist, INDUSTRY_COLS) if r["date"] > rows[-1]["date"]]
-                if new_rows:
-                    rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_INDUSTRY:]
-                    print(f"[INFO] 行业 {name} 增量更新 {len(new_rows)} 行")
-            except Exception as e:
-                print(f"[WARN] 行业 {name} 增量拉取失败, 使用缓存数据: {e}")
-                stale = True
-    if len(rows) < 20:
-        try:
-            start = (today - timedelta(days=400)).strftime("%Y%m%d")
-            hist = fetch_with_retry(
-                ak.stock_board_industry_hist_em, symbol=name, period="日k",
-                start_date=start, end_date=today.strftime("%Y%m%d"), adjust="",
-            )
-            hist = normalize_ohlcv(hist, INDUSTRY_COLS)
-            rows = df_to_rows(hist, INDUSTRY_COLS)[-CACHE_DAYS_INDUSTRY:]
-            print(f"[INFO] 行业 {name} 全量拉取 {len(rows)} 行")
-        except Exception as e:
-            print(f"[WARN] 行业 {name} 全量拉取失败: {e}")
-            if len(rows) >= 20:
-                stale = True
-            else:
-                return None, True
-    entry["rows"] = rows
-    df = rows_to_df(rows, INDUSTRY_COLS)
-    df = df.rename(columns={"date": "日期", "amount": "成交额", "turnover": "换手率"})
-    df["date"] = df["日期"]
-    return df, stale
+    today_str = today.strftime("%Y-%m-%d")
+    ref = ref_date or today_str
+    if len(rows) >= 20:
+        if rows[-1]["date"] < today_str:
+            start = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date() + timedelta(days=1)
+            sd, ed = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
+            new_rows = [r for r in _try_sources([
+                (ak.stock_board_industry_hist_em, {"symbol": name, "period": "日k", "start_date": sd, "end_date": ed, "adjust": ""}),
+            ], INDUSTRY_COLS, f"行业 {name} 增量") if r["date"] > rows[-1]["date"]]
+            if new_rows:
+                rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_INDUSTRY:]
+        stale = rows[-1]["date"] < ref
+        entry["rows"] = rows[-CACHE_DAYS_INDUSTRY:]
+        df = rows_to_df(entry["rows"], INDUSTRY_COLS)
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "turnover": "换手率"})
+        df["date"] = df["日期"]
+        return df, stale
+    start = (today - timedelta(days=400)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+    rows = _try_sources([
+        (ak.stock_board_industry_hist_em, {"symbol": name, "period": "日k", "start_date": start, "end_date": end, "adjust": ""}),
+    ], INDUSTRY_COLS, f"行业 {name} 全量")
+    rows = rows[-CACHE_DAYS_INDUSTRY:]
+    if len(rows) >= 20:
+        entry["rows"] = rows
+        df = rows_to_df(rows, INDUSTRY_COLS)
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "turnover": "换手率"})
+        df["date"] = df["日期"]
+        return df, False
+    return None, True
 
 
-def get_etf_df(symbol: str, cache: dict):
-    """ETF 日线: 有缓存时仅增量拉取最新交易日, 失败则回退缓存。返回 (DataFrame, stale)。"""
+def get_etf_df(symbol: str, cache: dict, snapshot: dict | None = None, ref_date: str | None = None):
+    """ETF 日线: 新浪快照(当日) -> 腾讯增量 -> 东财增量 -> 缓存。返回 (DataFrame, stale)。"""
     key = f"etf:{symbol}"
     entry = cache["series"].setdefault(key, {"kind": "etf", "rows": []})
     rows = sorted(entry.get("rows", []), key=lambda r: r["date"])
     today = date.today()
-    stale = False
-    if rows:
-        last_date = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date()
-        start = last_date + timedelta(days=1)
-        if start <= today:
-            try:
-                ehist = fetch_with_retry(
-                    ak.fund_etf_hist_em, symbol=symbol, period="daily",
-                    start_date=start.strftime("%Y%m%d"), end_date=today.strftime("%Y%m%d"), adjust="",
-                )
-                ehist = normalize_ohlcv(ehist, ETF_COLS)
-                new_rows = [r for r in df_to_rows(ehist, ETF_COLS) if r["date"] > rows[-1]["date"]]
-                if new_rows:
-                    rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_ETF:]
-                    print(f"[INFO] ETF {symbol} 增量更新 {len(new_rows)} 行")
-            except Exception as e:
-                print(f"[WARN] ETF {symbol} 增量拉取失败, 使用缓存数据: {e}")
-                stale = True
-    if len(rows) < 10:
-        try:
-            start = (today - timedelta(days=60)).strftime("%Y%m%d")
-            ehist = fetch_with_retry(
-                ak.fund_etf_hist_em, symbol=symbol, period="daily",
-                start_date=start, end_date=today.strftime("%Y%m%d"), adjust="",
-            )
-            ehist = normalize_ohlcv(ehist, ETF_COLS)
-            rows = df_to_rows(ehist, ETF_COLS)[-CACHE_DAYS_ETF:]
-            print(f"[INFO] ETF {symbol} 全量拉取 {len(rows)} 行")
-        except Exception as e:
-            print(f"[WARN] ETF {symbol} 拉取失败: {e}")
-            if len(rows) >= 10:
-                stale = True
-            else:
-                return None, True
-    entry["rows"] = rows
-    df = rows_to_df(rows, ETF_COLS)
-    df = df.rename(columns={"close": "收盘", "amount": "成交额"})
-    return df, stale
-
+    today_str = today.strftime("%Y-%m-%d")
+    ref = ref_date or today_str
+    full = _etf_full_code(symbol)
+    if len(rows) >= 10:
+        snap = (snapshot or {}).get(full)
+        if snap and snap["date"] > rows[-1]["date"]:
+            rows.append({c: snap[c] for c in ETF_COLS})
+            rows = sorted(rows, key=lambda r: r["date"])
+            print(f"[INFO] ETF {symbol} 新浪快照更新至 {snap['date']}")
+        if rows[-1]["date"] < today_str:
+            start = datetime.strptime(rows[-1]["date"], "%Y-%m-%d").date() + timedelta(days=1)
+            sd, ed = start.strftime("%Y%m%d"), today.strftime("%Y%m%d")
+            new_rows = [r for r in _try_sources([
+                (ak.stock_zh_a_hist_tx, {"symbol": symbol, "period": "daily", "start_date": sd, "end_date": ed, "adjust": ""}),
+                (ak.fund_etf_hist_em, {"symbol": symbol, "period": "daily", "start_date": sd, "end_date": ed, "adjust": ""}),
+            ], ETF_COLS, f"ETF {symbol} 增量") if r["date"] > rows[-1]["date"]]
+            if new_rows:
+                rows = sorted(rows + new_rows, key=lambda r: r["date"])[-CACHE_DAYS_ETF:]
+        stale = rows[-1]["date"] < ref
+        entry["rows"] = rows[-CACHE_DAYS_ETF:]
+        df = rows_to_df(entry["rows"], ETF_COLS)
+        df = df.rename(columns={"close": "收盘", "amount": "成交额"})
+        return df, stale
+    start = (today - timedelta(days=60)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+    rows = _try_sources([
+        (ak.stock_zh_a_hist_tx, {"symbol": symbol, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+        (ak.fund_etf_hist_em, {"symbol": symbol, "period": "daily", "start_date": start, "end_date": end, "adjust": ""}),
+    ], ETF_COLS, f"ETF {symbol} 全量")
+    rows = rows[-CACHE_DAYS_ETF:]
+    if len(rows) >= 10:
+        entry["rows"] = rows
+        df = rows_to_df(rows, ETF_COLS)
+        df = df.rename(columns={"close": "收盘", "amount": "成交额"})
+        return df, False
+    return None, True
 
 
 def calc_percentile(series: pd.Series, window: int = 250) -> float:
@@ -324,9 +386,13 @@ def calc_index_metrics(name: str, code: str, category: str, tag: str, market_df:
 
 def fetch_market_data():
     cache = load_cache()
-    print("[INFO] 正在拉取全市场基准数据...")
-    sh_df, sh_stale = get_index_df("sh000001", cache)
-    sz_df, sz_stale = get_index_df("sz399001", cache)
+    all_index_codes = ["sh000001", "sz399001", "sz399371", "sz399370", "sh000300", "sh000905", "sh000852", "sz399006", "sh000688", "sh000016", "sh000906"]
+    all_etf_codes = ["510300", "159338", "588000", "512100", "159915", "510500", "510050", "588190"]
+    snapshot = fetch_sina_snapshot(all_index_codes + [_etf_full_code(s) for s in all_etf_codes])
+    ref_date = max((r["date"] for r in snapshot.values()), default=None) or date.today().strftime("%Y-%m-%d")
+    print(f"[INFO] 正在拉取全市场基准数据... (参考日期 {ref_date})")
+    sh_df, sh_stale = get_index_df("sh000001", cache, snapshot, ref_date)
+    sz_df, sz_stale = get_index_df("sz399001", cache, snapshot, ref_date)
     if sh_df is None or sz_df is None:
         raise RuntimeError("全市场基准数据不可用且无缓存, 本次无法生成看板")
     if sh_stale or sz_stale:
@@ -343,7 +409,7 @@ def fetch_market_data():
     index_dfs = {"sh000001": sh_df, "sz399001": sz_df}
     index_stale = {"sh000001": sh_stale, "sz399001": sz_stale}
     for code in index_codes:
-        df, stale = get_index_df(code, cache)
+        df, stale = get_index_df(code, cache, snapshot, latest_date)
         index_dfs[code] = df
         index_stale[code] = stale
 
@@ -398,7 +464,7 @@ def fetch_market_data():
     for b_name in industry_names:
         try:
             row = spot_map.get(b_name)
-            hist, ind_stale = get_industry_df(b_name, cache)
+            hist, ind_stale = get_industry_df(b_name, cache, latest_date)
             if hist is None or len(hist) < 20:
                 continue
             hist = hist.tail(250).copy()
@@ -450,6 +516,8 @@ def fetch_market_data():
         except Exception as e:
             print(f"[WARN] 行业 {b_name} 跳过: {e}")
             continue
+        finally:
+            time.sleep(0.5)
     industry_rows = sorted(industry_rows, key=lambda x: x["crowding"], reverse=True)
 
     print("[INFO] 正在拉取宽基ETF资金趋势...")
@@ -466,7 +534,7 @@ def fetch_market_data():
     ]
     for etf_name, symbol in etf_targets:
         try:
-            ehist, etf_stale = get_etf_df(symbol, cache)
+            ehist, etf_stale = get_etf_df(symbol, cache, snapshot, latest_date)
             if ehist is None or len(ehist) < 2:
                 continue
             ehist = ehist.tail(15)
@@ -503,6 +571,7 @@ def fetch_market_data():
             "value": val_100,
             "growth": grw_100,
             "subs": style_subs,
+            "verdict": style_verdict(val_100, grw_100),
         },
         "broad_indices": broad_indices,
         "industries": industry_rows,
@@ -520,7 +589,7 @@ def build_mobile_summary(data: dict, pages_url: str = "") -> str:
     lines = [
         f"\u3010A\u80a1\u62e5\u6324\u5ea6\u65e5\u62a5 \u00b7 {data['date']}\u3011",
         f"\u4e24\u5e02\u6210\u4ea4\uff1a{data['total_amt_yi']} \u4ebf",
-        f"\u98ce\u683c\u5bf9\u7167\uff1a{data['style']['verdict']}",
+        f"\u98ce\u683c\u5bf9\u7167\uff1a{data['style'].get('verdict', '风格对照数据暂缺')}",
     ]
 
     if hot_top3:
