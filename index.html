@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A股每日拥挤度与风格看板 (2026-12-11)</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f4f6f9; color: #1f2329; margin: 0; padding: 16px;}
+.container { max-width: 1440px; margin: 0 auto;}
+.header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 16px;}
+.header h1 { font-size: 20px; margin: 0;}
+.meta { font-size: 12px; color: #646a73; background: #fff; padding: 6px 12px; border-radius: 6px; border: 1px solid #e5e6eb;}
+.section-title { font-size: 16px; font-weight: 700; border-left: 4px solid #165dff; padding-left: 10px; margin: 22px 0 12px;}
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px;}
+.grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px;}
+.grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px;}
+.card { background: #fff; border-radius: 8px; padding: 14px 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); border: 1px solid #eaecf0;}
+.card h3 { font-size: 13px; color: #4e5969; margin: 0 0 10px;}
+.style-banner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; background: #f8faff; border: 1px solid #d6e4ff; border-radius: 6px; padding: 10px 14px; margin-bottom: 12px; gap: 8px;}
+.style-verdict { font-size: 14px; font-weight: 700; color: #165dff;}
+.style-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 10px;}
+.style-box { background: #fafafa; border-radius: 6px; padding: 10px 12px; border: 1px solid #f0f0f0;}
+.style-box.st-title { font-size: 13px; font-weight: 700; margin-bottom: 4px;}
+.style-box.st-score { font-size: 20px; font-weight: 700;}
+.style-sub-row { display: flex; justify-content: space-between; font-size: 12px; padding: 5px 0; border-bottom: 1px dashed #f2f3f5;}
+.style-sub-row:last-child { border-bottom: none;}
+.rank-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px dashed #f2f3f5; font-size: 13px;}
+.rank-row:last-child { border-bottom: none;}
+.etf-val { font-size: 20px; font-weight: 700; margin: 4px 0;}
+.pos { color: #d92d20;}
+.neg { color: #079455;}
+.sub-text { font-size: 12px; color: #86909c;}
+.toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 10px;}
+input.search { padding: 7px 12px; border: 1px solid #d0d5dd; border-radius: 6px; width: 240px; font-size: 13px;}
+.legend { font-size: 12px; color: #667085; display: flex; align-items: center; gap: 6px;}
+.color-bar { width: 90px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, #52c41a, #fadb14, #ff4d4f);}
+.table-wrap { background: #fff; border-radius: 8px; overflow-x: auto; border: 1px solid #eaecf0;}
+table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: right;}
+th { background: #f8f9fb; color: #4e5969; font-weight: 600; padding: 10px 12px; cursor: pointer; user-select: none; border-bottom: 1px solid #e5e6eb; white-space: nowrap;}
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left;}
+td { padding: 9px 12px; border-bottom: 1px solid #f2f3f5; white-space: nowrap;}
+tr:hover { background: #f9fafb;}
+.bar-box { display: flex; align-items: center; justify-content: flex-end; gap: 8px;}
+.mini-bar { width: 64px; height: 6px; background: #f2f3f5; border-radius: 3px; overflow: hidden;}
+.mini-fill { height: 100%;}
+.badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;}
+.tag-hot { background: #ffece8; color: #f53f3f;}
+.tag-warm { background: #fff3e8; color: #ff7d00;}
+.tag-mild-warm { background: #fff7e8; color: #d25f00;}
+.tag-neutral { background: #f2f3f5; color: #4e5969;}
+.tag-mild-cold { background: #e8ffea; color: #009a29;}
+.tag-cold { background: #e8fffb; color: #0fc6c2;}
+.sig-pill { border: 1px solid #ffa39e; color: #cf1322; background: #fff1f0; padding: 1px 6px; border-radius: 8px; font-size: 11px; margin-left: 4px;}
+</style>
+</head>
+<body>
+<div class="container">
+<div class="header">
+<h1>A股每日拥挤度、风格对照与资金看板</h1>
+<div class="meta">数据截止：2026-12-11 收盘 ｜ 两市成交额：17142.1 亿 ｜ 公式：60% 占比分位 + 40% 活跃度分位</div>
+</div>
+<div class="section-title">一、风格指数参照（国证价值100 vs 国证成长100）</div>
+<div class="grid-2" id="style-section"></div>
+<div class="section-title">二、核心榜单（行业资金扎堆与分位极值）</div>
+<div class="grid-3">
+<div class="card">
+<h3>成交额占比最高 TOP3（视角 A · 资金扎堆）</h3>
+
+</div>
+<div class="card">
+<h3>近一年分位数最高 TOP3（视角 B · 拥挤过热）</h3>
+
+</div>
+<div class="card">
+<h3>近一年分位数最低 TOP3（视角 C · 冰点潜伏）</h3>
+
+</div>
+</div>
+<div class="section-title">三、核心宽基 ETF 资金动向（近 10 日趋势）</div>
+<div class="grid-4" id="etf-grid"></div>
+<div class="section-title">四、全量明细（点击表头全局排序）</div>
+<div class="toolbar">
+<input class="search" id="searchInput" placeholder="搜索指数或行业名称..." oninput="filterTable()">
+<div class="legend">
+<div class="color-bar"></div>
+<span>分位色阶：绿(冷) → 黄 → 红(热)</span>
+</div>
+</div>
+<div class="table-wrap">
+<table id="mainTable">
+<thead>
+<tr>
+<th onclick="sortTable(0)">名称 ↕</th>
+<th onclick="sortTable(1)">大类 ↕</th>
+<th onclick="sortTable(2)">相对拥挤度 ↕</th>
+<th onclick="sortTable(3)">拥挤度环比 ↕</th>
+<th onclick="sortTable(4)">等级 ↕</th>
+<th onclick="sortTable(5)">涨跌幅% ↕</th>
+<th onclick="sortTable(6)">成交额(亿) ↕</th>
+<th onclick="sortTable(7)">成交额占比% ↕</th>
+<th onclick="sortTable(8)">占比分位 ↕</th>
+<th onclick="sortTable(9)">分位环比 ↕</th>
+<th onclick="sortTable(10)">活跃度分位 ↕</th>
+<th>信号</th>
+</tr>
+</thead>
+<tbody id="tableBody"></tbody>
+</table>
+</div>
+</div>
+<script>
+const RAW_DATA = {"date": "2026-12-11", "total_amount": 1714213269600.0, "total_amt_yi": 17142.1, "style": {"value": {"name": "国证价值100", "code": "sz399371", "tag": "国证口径", "category": "价值风格", "crowding": 94.8, "crowding_diff": 42.9, "level": "极度拥挤", "level_cls": "tag-hot", "close": 6961.83, "pct_chg": -0.1, "amt_yi": 2066.3, "amt_ratio": 12.05, "amt_rank": 94.4, "rank_diff": 44.0, "turn_rank": 95.4, "signals": ["拥挤过热", "快速升温"]}, "growth": {"name": "国证成长100", "code": "sz399370", "tag": "国证口径", "category": "成长风格", "crowding": 84.1, "crowding_diff": 12.3, "level": "高度拥挤", "level_cls": "tag-warm", "close": 4140.86, "pct_chg": -0.91, "amt_yi": 4115.3, "amt_ratio": 24.01, "amt_rank": 83.2, "rank_diff": 0.0, "turn_rank": 85.5, "signals": ["快速升温"]}, "subs": [{"name": "科创50", "code": "sh000688", "tag": "科创板口径", "category": "成长风格", "crowding": 97.4, "crowding_diff": 6.6, "level": "极度拥挤", "level_cls": "tag-hot", "close": 1347.97, "pct_chg": -2.82, "amt_yi": 1348.8, "amt_ratio": 7.87, "amt_rank": 99.2, "rank_diff": -0.4, "turn_rank": 94.6, "signals": ["拥挤过热", "一年新高"]}, {"name": "上证50", "code": "sh000016", "tag": "大盘蓝筹", "category": "价值风格", "crowding": 79.1, "crowding_diff": 10.7, "level": "高度拥挤", "level_cls": "tag-warm", "close": 2799.54, "pct_chg": -0.83, "amt_yi": 1404.0, "amt_ratio": 8.19, "amt_rank": 78.4, "rank_diff": 2.8, "turn_rank": 80.1, "signals": ["快速升温"]}, {"name": "沪深300", "code": "sh000300", "tag": "核心资产", "category": "大盘均衡", "crowding": 75.3, "crowding_diff": 28.1, "level": "高度拥挤", "level_cls": "tag-warm", "close": 3989.75, "pct_chg": -0.68, "amt_yi": 4699.1, "amt_ratio": 27.41, "amt_rank": 68.8, "rank_diff": 18.0, "turn_rank": 85.1, "signals": ["快速升温"]}, {"name": "中证500", "code": "sh000905", "tag": "中盘代表", "category": "中盘均衡", "crowding": 74.5, "crowding_diff": 14.7, "level": "高度拥挤", "level_cls": "tag-warm", "close": 6486.88, "pct_chg": -1.14, "amt_yi": 3366.5, "amt_ratio": 19.64, "amt_rank": 63.6, "rank_diff": 8.4, "turn_rank": 90.9, "signals": ["快速升温"]}, {"name": "中证1000", "code": "sh000852", "tag": "小盘代表", "category": "中小盘成长", "crowding": 34.4, "crowding_diff": -4.1, "level": "偏冷清", "level_cls": "tag-mild-cold", "close": 6135.91, "pct_chg": -0.84, "amt_yi": 3144.6, "amt_ratio": 18.34, "amt_rank": 2.8, "rank_diff": -15.2, "turn_rank": 81.7, "signals": []}, {"name": "创业板指", "code": "sz399006", "tag": "创业板口径", "category": "成长风格", "crowding": 16.4, "crowding_diff": -1.4, "level": "极度冷清", "level_cls": "tag-cold", "close": 2316.96, "pct_chg": -0.96, "amt_yi": 3880.3, "amt_ratio": 22.64, "amt_rank": 0.8, "rank_diff": -5.6, "turn_rank": 39.8, "signals": ["极度冷清"]}], "verdict": "价值风格明显更拥挤 (94.8 vs 84.1)"}, "broad_indices": [{"name": "科创50", "code": "sh000688", "tag": "科创板口径", "category": "成长风格", "crowding": 97.4, "crowding_diff": 6.6, "level": "极度拥挤", "level_cls": "tag-hot", "close": 1347.97, "pct_chg": -2.82, "amt_yi": 1348.8, "amt_ratio": 7.87, "amt_rank": 99.2, "rank_diff": -0.4, "turn_rank": 94.6, "signals": ["拥挤过热", "一年新高"]}, {"name": "国证价值100", "code": "sz399371", "tag": "国证口径", "category": "价值风格", "crowding": 94.8, "crowding_diff": 42.9, "level": "极度拥挤", "level_cls": "tag-hot", "close": 6961.83, "pct_chg": -0.1, "amt_yi": 2066.3, "amt_ratio": 12.05, "amt_rank": 94.4, "rank_diff": 44.0, "turn_rank": 95.4, "signals": ["拥挤过热", "快速升温"]}, {"name": "上证指数", "code": "sh000001", "tag": "核心指数", "category": "大盘均衡", "crowding": 93.8, "crowding_diff": 17.4, "level": "极度拥挤", "level_cls": "tag-hot", "close": 3629.1, "pct_chg": -0.65, "amt_yi": 8518.8, "amt_ratio": 49.7, "amt_rank": 100.0, "rank_diff": 3.2, "turn_rank": 84.6, "signals": ["拥挤过热", "快速升温", "一年新高"]}, {"name": "国证成长100", "code": "sz399370", "tag": "国证口径", "category": "成长风格", "crowding": 84.1, "crowding_diff": 12.3, "level": "高度拥挤", "level_cls": "tag-warm", "close": 4140.86, "pct_chg": -0.91, "amt_yi": 4115.3, "amt_ratio": 24.01, "amt_rank": 83.2, "rank_diff": 0.0, "turn_rank": 85.5, "signals": ["快速升温"]}, {"name": "上证50", "code": "sh000016", "tag": "大盘蓝筹", "category": "价值风格", "crowding": 79.1, "crowding_diff": 10.7, "level": "高度拥挤", "level_cls": "tag-warm", "close": 2799.54, "pct_chg": -0.83, "amt_yi": 1404.0, "amt_ratio": 8.19, "amt_rank": 78.4, "rank_diff": 2.8, "turn_rank": 80.1, "signals": ["快速升温"]}, {"name": "中证800", "code": "sh000906", "tag": "核心指数", "category": "大盘均衡", "crowding": 79.0, "crowding_diff": 23.5, "level": "高度拥挤", "level_cls": "tag-warm", "close": 4414.27, "pct_chg": -0.8, "amt_yi": 8065.6, "amt_ratio": 47.05, "amt_rank": 72.8, "rank_diff": 14.4, "turn_rank": 88.4, "signals": ["快速升温"]}, {"name": "沪深300", "code": "sh000300", "tag": "核心资产", "category": "大盘均衡", "crowding": 75.3, "crowding_diff": 28.1, "level": "高度拥挤", "level_cls": "tag-warm", "close": 3989.75, "pct_chg": -0.68, "amt_yi": 4699.1, "amt_ratio": 27.41, "amt_rank": 68.8, "rank_diff": 18.0, "turn_rank": 85.1, "signals": ["快速升温"]}, {"name": "中证500", "code": "sh000905", "tag": "中盘代表", "category": "中盘均衡", "crowding": 74.5, "crowding_diff": 14.7, "level": "高度拥挤", "level_cls": "tag-warm", "close": 6486.88, "pct_chg": -1.14, "amt_yi": 3366.5, "amt_ratio": 19.64, "amt_rank": 63.6, "rank_diff": 8.4, "turn_rank": 90.9, "signals": ["快速升温"]}, {"name": "中证1000", "code": "sh000852", "tag": "小盘代表", "category": "中小盘成长", "crowding": 34.4, "crowding_diff": -4.1, "level": "偏冷清", "level_cls": "tag-mild-cold", "close": 6135.91, "pct_chg": -0.84, "amt_yi": 3144.6, "amt_ratio": 18.34, "amt_rank": 2.8, "rank_diff": -15.2, "turn_rank": 81.7, "signals": []}, {"name": "深证成指", "code": "sz399001", "tag": "核心指数", "category": "大盘均衡", "crowding": 26.8, "crowding_diff": 5.8, "level": "偏冷清", "level_cls": "tag-mild-cold", "close": 10684.36, "pct_chg": -1.03, "amt_yi": 8623.3, "amt_ratio": 50.3, "amt_rank": 0.4, "rank_diff": -3.2, "turn_rank": 66.4, "signals": []}, {"name": "创业板指", "code": "sz399006", "tag": "创业板口径", "category": "成长风格", "crowding": 16.4, "crowding_diff": -1.4, "level": "极度冷清", "level_cls": "tag-cold", "close": 2316.96, "pct_chg": -0.96, "amt_yi": 3880.3, "amt_ratio": 22.64, "amt_rank": 0.8, "rank_diff": -5.6, "turn_rank": 39.8, "signals": ["极度冷清"]}], "industries": [], "etfs": [{"name": "沪深300ETF", "code": "510300", "close": 4.067, "pct_chg": -0.64, "pct_chg_5d": 0.1, "amt": 44.4, "flow": 291.86, "avg_flow": 20.85, "spark": [4.023, 4.033, 3.97, 3.959, 4.162, 4.183, 4.159, 4.151, 4.129, 4.08, 4.063, 4.088, 4.069, 4.093, 4.067], "stale": false}, {"name": "中证A500ETF", "code": "159338", "close": 1.03, "pct_chg": -0.87, "pct_chg_5d": 0.49, "amt": 55.3, "flow": 169.59, "avg_flow": 12.11, "spark": [1.011, 1.011, 0.991, 0.987, 1.046, 1.058, 1.052, 1.053, 1.048, 1.03, 1.025, 1.038, 1.032, 1.039, 1.03], "stale": false}], "cache_meta": {"series": 19, "updated_at": "2026-12-12"}};
+function heatColor(pct) {
+  const hue = Math.round((100 - Math.min(100, Math.max(0, pct))) * 1.2);
+  return `hsl(${hue}, 78%, 62%)`;
+}
+function renderStyleSection() {
+  const el = document.getElementById('style-section');
+  const st = RAW_DATA.style || {};
+  const v = st.value_100;
+  const g = st.growth_100;
+  const vCard = v ? `
+    <div class="style-box">
+      <div class="st-title">国证价值100 (${v.code})</div>
+      <div class="st-score" style="color:#cf1322;">${v.crowding.toFixed(1)} <span class="badge ${v.level_cls}">${v.level}</span></div>
+      <div class="sub-text" style="margin-top:6px;">
+        涨跌 <span class="${v.pct_chg >= 0 ? 'pos' : 'neg'}">${v.pct_chg >= 0 ? '+' : ''}${v.pct_chg}%</span> ｜ 成交额 ${v.amt_yi}亿 ｜ 占比 ${v.amt_ratio}% (分位 ${v.amt_rank}%)
+      </div>
+    </div>` : '<div class="style-box">国证价值100 数据暂不可用</div>';
+  const gCard = g ? `
+    <div class="style-box">
+      <div class="st-title">国证成长100 (${g.code})</div>
+      <div class="st-score" style="color:#165dff;">${g.crowding.toFixed(1)} <span class="badge ${g.level_cls}">${g.level}</span></div>
+      <div class="sub-text" style="margin-top:6px;">
+        涨跌 <span class="${g.pct_chg >= 0 ? 'pos' : 'neg'}">${g.pct_chg >= 0 ? '+' : ''}${g.pct_chg}%</span> ｜ 成交额 ${g.amt_yi}亿 ｜ 占比 ${g.amt_ratio}% (分位 ${g.amt_rank}%)
+      </div>
+    </div>` : '<div class="style-box">国证成长100 数据暂不可用</div>';
+  const subsHtml = (st.subs || []).map(s => `
+    <div class="style-sub-row">
+      <span><b>${s.name}</b> <span class="sub-text">(${s.category})</span></span>
+      <span>
+        拥挤度 <b>${s.crowding.toFixed(1)}</b> ·
+        涨跌 <span class="${s.pct_chg >= 0 ? 'pos' : 'neg'}">${s.pct_chg >= 0 ? '+' : ''}${s.pct_chg}%</span>
+      </span>
+    </div>`).join('');
+  el.innerHTML = `
+    <div class="card">
+      <div class="style-banner">
+        <span class="style-verdict">核心对照：${st.verdict || ''}</span>
+        <span class="sub-text">正值偏价值，负值偏成长</span>
+      </div>
+      <div class="style-metrics">${vCard}${gCard}</div>
+      <div class="sub-text">说明：拥挤度综合反映当前资金交易热度与历史分位，可辅助判断价值防御与成长进攻的轮动强弱。</div>
+    </div>
+    <div class="card">
+      <h3>大小盘与成长/价值辅助参照</h3>
+      ${subsHtml || '<div class="sub-text">暂无辅助指数数据</div>'}
+    </div>`;
+}
+function renderETFs() {
+  const grid = document.getElementById('etf-grid');
+  (RAW_DATA.etfs || []).forEach(item => {
+    const cls = item.today >= 0 ? 'pos' : 'neg';
+    const sign = item.today >= 0 ? '+' : '';
+    const pts = item.sparkline || [];
+    const min = pts.length ? Math.min(...pts) : 0;
+    const max = pts.length ? Math.max(...pts) : 1;
+    const range = (max - min) || 1;
+    const poly = pts.length > 1
+      ? pts.map((v, i) => `${(i/(pts.length-1))*120},${28 - ((v-min)/range)*24}`).join(' ')
+      : '0,14 120,14';
+    const stroke = item.today >= 0 ? '#d92d20' : '#079455';
+    grid.innerHTML += `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <b>${item.name}</b>
+          <span class="sub-text">5日 ${item.sum5 >= 0 ? '+' : ''}${item.sum5}亿</span>
+        </div>
+        <div class="etf-val ${cls}">${sign}${item.today} <span style="font-size:12px;font-weight:400;">亿</span></div>
+        <svg width="100%" height="32" viewBox="0 0 120 32" preserveAspectRatio="none">
+          <polyline fill="none" stroke="${stroke}" stroke-width="2" points="${poly}" />
+        </svg>
+      </div>`;
+  });
+}
+function renderRows(rows) {
+  const tbody = document.getElementById('tableBody');
+  tbody.innerHTML = '';
+  rows.forEach(r => {
+    const barColor = r.crowding >= 70 ? '#cf1322' : (r.crowding >= 40 ? '#d48806' : '#389e0d');
+    const diffCls = r.crowding_diff >= 0 ? 'pos' : 'neg';
+    const chgCls = r.pct_chg >= 0 ? 'pos' : 'neg';
+    const rDiffCls = r.rank_diff >= 0 ? 'pos' : 'neg';
+    const sigHtml = (r.signals || []).map(s => `<span class="sig-pill">${s}</span>`).join('');
+    tbody.innerHTML += `
+      <tr>
+        <td><b>${r.name}</b></td>
+        <td><span class="badge tag-neutral">${r.category}</span></td>
+        <td>
+          <div class="bar-box">
+            <div class="mini-bar"><div class="mini-fill" style="width:${r.crowding}%;background:${barColor}"></div></div>
+            <b style="color:${barColor}">${r.crowding.toFixed(1)}</b>
+          </div>
+        </td>
+        <td class="${diffCls}">${r.crowding_diff >= 0 ? '+' : ''}${r.crowding_diff.toFixed(1)}</td>
+        <td><span class="badge ${r.level_cls}">${r.level}</span></td>
+        <td class="${chgCls}">${r.pct_chg >= 0 ? '+' : ''}${r.pct_chg.toFixed(2)}%</td>
+        <td>${r.amt_yi.toFixed(1)}</td>
+        <td>${r.amt_ratio.toFixed(2)}%</td>
+        <td style="background:${heatColor(r.amt_rank)};font-weight:600;">${r.amt_rank.toFixed(1)}%</td>
+        <td class="${rDiffCls}">${r.rank_diff >= 0 ? '+' : ''}${r.rank_diff.toFixed(1)}</td>
+        <td style="background:${heatColor(r.turn_rank)};">${r.turn_rank.toFixed(1)}%</td>
+        <td style="text-align:left;">${sigHtml}</td>
+      </tr>`;
+  });
+}
+let allRows = [...(RAW_DATA.indices || []), ...(RAW_DATA.industries || [])];
+let sortAsc = false;
+function filterTable() {
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const filtered = allRows.filter(r => r.name.toLowerCase().includes(q) || r.category.toLowerCase().includes(q));
+  renderRows(filtered);
+}
+function sortTable(colIdx) {
+  const keys = ['name', 'category', 'crowding', 'crowding_diff', 'level', 'pct_chg', 'amt_yi', 'amt_ratio', 'amt_rank', 'rank_diff', 'turn_rank'];
+  const key = keys[colIdx];
+  sortAsc = !sortAsc;
+  allRows.sort((a, b) => {
+    if (typeof a[key] === 'string') return sortAsc ? a[key].localeCompare(b[key]) : b[key].localeCompare(a[key]);
+    return sortAsc ? a[key] - b[key] : b[key] - a[key];
+  });
+  filterTable();
+}
+renderStyleSection();
+renderETFs();
+renderRows(allRows);
+</script>
+</body>
+</html>
