@@ -15,6 +15,7 @@ CACHE_PATH = os.path.join(CACHE_DIR, "market_history.json")
 CACHE_DAYS_INDEX = 260
 CACHE_DAYS_INDUSTRY = 260
 CACHE_DAYS_ETF = 30
+CACHE_DAYS_SUB = 30  # 申购/份额历史保留天数
 
 INDEX_COLS = ["date", "open", "high", "low", "close", "volume", "amount"]
 INDUSTRY_COLS = ["date", "close", "amount", "volume"]
@@ -164,6 +165,17 @@ def _etf_full_code(symbol: str) -> str:
     return "sh" + symbol if symbol.startswith("5") else "sz" + symbol
 
 
+# 17 类宽基代表 ETF (朋友看板同口径): 每类取规模最大的代表 ETF, 净申购 = 份额变化 x 收盘价
+SUB_TARGETS = [
+    ("中证A500", "159338"), ("沪深300", "510300"), ("科创50", "588000"),
+    ("中证1000", "512100"), ("创业板指", "159915"), ("中证500", "510500"),
+    ("上证50", "510050"), ("创业板50", "159150"), ("科创100", "588190"),
+    ("上证综合", "510210"), ("科创创业50", "588380"), ("中证2000", "563300"),
+    ("科创综指", "589000"), ("深证100", "159901"), ("科创200", "588200"),
+    ("中证A50", "159592"), ("中证800", "515800"),
+]
+
+
 def style_verdict(val, grw):
     if not val or not grw:
         return "风格对照数据暂缺"
@@ -308,6 +320,271 @@ def calc_percentile(series: pd.Series, window: int = 250) -> float:
     return round(float((s <= latest).mean() * 100), 1)
 
 
+
+def fetch_sw_level2():
+    """申万二级列表: 乐咕乐股 items?level=2 (HTML 片段)。返回 [(code, name, parent_name)]，code 不带 .SI。
+    akshare 的 index_second_info_sw 抓同一页面的静态 HTML, 二级是动态加载的故恒返回 0 行, 这里直接调 items 接口。"""
+    url = "https://legulegu.com/stockdata/sw-industry-overview/items?level=2"
+    try:
+        resp = fetch_with_retry(requests.get, url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+        }, timeout=20)
+        resp.raise_for_status()
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(resp.text, "lxml")
+        out = []
+        for it in soup.find_all("div", class_="lg-industries-item"):
+            code_el = it.find("div", class_="lg-industries-item-chinese-title")
+            num_el = it.find("div", class_="lg-industries-item-number")
+            if not code_el or not num_el:
+                continue
+            code = code_el.get_text().strip().replace(".SI", "")
+            txt = num_el.get_text()
+            name = txt.split("(")[0].strip()
+            parent = txt.split("[")[1].split("]")[0].strip() if "[" in txt else ""
+            if code and name:
+                out.append((code, name, parent))
+        print(f"[INFO] 申万二级列表共 {len(out)} 个")
+        return out
+    except Exception as e:
+        print(f"[WARN] 申万二级列表拉取失败: {e}")
+        return []
+
+
+def fetch_sw_spot():
+    """申万现货: 一级 + 二级各一次调用, 返回 {code: {close, amount, volume, prev_close}}。
+    用于每日增量 (index_hist_sw 无日期范围参数, 不能只拉最新一天)。失败返回 {}。"""
+    out = {}
+    for level in ("一级行业", "二级行业"):
+        try:
+            df = fetch_with_retry(ak.index_spot_sw, symbol=level)
+        except Exception as e:
+            print(f"[WARN] 申万现货 {level} 拉取失败: {e}")
+            continue
+        if df is None or len(df) == 0:
+            continue
+        for _, r in df.iterrows():
+            code = str(r["指数代码"]).replace(".SI", "")
+            try:
+                out[code] = {
+                    "close": float(r["最新价"]),
+                    "amount": float(r["成交额"]),
+                    "volume": float(r["成交量"]),
+                    "prev_close": float(r["昨收盘"]),
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+    print(f"[INFO] 申万现货共 {len(out)} 个指数")
+    return out
+
+
+def get_sw_hist_df(code: str, cache: dict, spot_map: dict | None = None, ref_date: str | None = None):
+    """申万指数日线: 现货增量(当日) -> 全量历史(index_hist_sw) -> 缓存。返回 (DataFrame, stale)。
+    列: 日期/close/成交额/成交量/date。数据源为申万宏源官网 (swsresearch.com)。"""
+    key = f"sw:{code}"
+    entry = cache["series"].setdefault(key, {"kind": "sw_industry", "rows": []})
+    rows = sorted(entry.get("rows", []), key=lambda r: r["date"])
+    today_str = date.today().strftime("%Y-%m-%d")
+    ref = ref_date or today_str
+    if len(rows) >= 20:
+        spot = (spot_map or {}).get(code)
+        if spot and rows[-1]["date"] < ref:
+            rows.append({"date": ref, "close": spot["close"], "amount": spot["amount"], "volume": spot["volume"]})
+            rows = sorted(rows, key=lambda r: r["date"])
+            print(f"[INFO] 申万 {code} 现货更新至 {ref}")
+        elif rows[-1]["date"] < today_str:
+            new_rows = _try_sources([
+                (ak.index_hist_sw, {"symbol": code, "period": "day"}),
+            ], ["date", "close", "amount", "volume"], f"申万 {code} 全量补")
+            if new_rows:
+                merged = {r["date"]: r for r in rows}
+                for r in new_rows:
+                    merged[r["date"]] = r
+                rows = sorted(merged.values(), key=lambda r: r["date"])[-CACHE_DAYS_INDUSTRY:]
+        stale = rows[-1]["date"] < ref
+        entry["rows"] = rows[-CACHE_DAYS_INDUSTRY:]
+        df = rows_to_df(entry["rows"], ["date", "close", "amount", "volume"])
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "volume": "成交量"})
+        df["date"] = df["日期"]
+        return df, stale
+    rows = _try_sources([
+        (ak.index_hist_sw, {"symbol": code, "period": "day"}),
+    ], ["date", "close", "amount", "volume"], f"申万 {code} 全量")
+    rows = rows[-CACHE_DAYS_INDUSTRY:]
+    if len(rows) >= 20:
+        entry["rows"] = rows
+        df = rows_to_df(rows, ["date", "close", "amount", "volume"])
+        df = df.rename(columns={"date": "日期", "amount": "成交额", "volume": "成交量"})
+        df["date"] = df["日期"]
+        return df, False
+    return None, True
+
+
+import re as _re
+
+# ETF -> 17 类宽基 的映射规则 (按基金简称匹配, 先匹配先得; 顺序按特异性从高到低)。
+# 规则经 2026-12-11 真实数据验证: 上交所成员合计与朋友数据.js 的类别合计基本一致
+# (沪深300 +14.76 vs +14.75, 中证1000 +55.74 vs +57.46, 中证500 +16.01 vs +16.19)。
+SMART_BETA_WORDS = ["红利", "低波", "价值", "成长", "增强", "指增", "动量", "质量"]
+CATEGORIZE_RULES = [
+    ("科创综指", r"科创综指|科综指|综指科创", []),
+    ("科创创业50", r"科创创业|双创50|双创ETF|双创基金|^双创$", ["AI", "智能", "增强", "龙头"]),
+    ("创业板50", r"创业板50", []),
+    ("创业板指", r"^创业板(指)?(ETF|基金|$)", []),
+    ("中证A500", r"A500", SMART_BETA_WORDS),
+    ("中证A50", r"A50(?!0)", SMART_BETA_WORDS + ["龙头"]),
+    ("科创50", r"科创50|科创板50|科创板$", []),
+    ("科创100", r"科创100", []),
+    ("科创200", r"科创200", []),
+    ("中证1000", r"1000", SMART_BETA_WORDS),
+    ("中证2000", r"2000", []),
+    ("沪深300", r"(?<!\d)300(?!\d)", SMART_BETA_WORDS),
+    ("中证500", r"(?<!\d)500(?!\d)", ["A500"] + SMART_BETA_WORDS),
+    ("中证800", r"(?<!\d)800(?!\d)", SMART_BETA_WORDS + ["现金"]),
+    ("上证50", r"上证50|^50ETF", []),
+    ("深证100", r"深证100", ["LOF"]),
+    ("上证综合", r"综指", ["科创", "科综指", "创业"]),
+]
+
+
+def categorize_etf(name: str) -> str | None:
+    """按基金简称把一只 ETF 归入 17 类宽基之一, 归不进返回 None。"""
+    name = str(name or "")
+    for cat, pat, excl in CATEGORIZE_RULES:
+        if _re.search(pat, name):
+            if any(e in name for e in excl):
+                continue
+            return cat
+    return None
+
+
+def fetch_etf_shares(cache: dict, trading_days: list, latest_date: str):
+    """ETF 份额 (全口径, 按类别汇总):
+    上交所按日 (fund_etf_scale_sse, 当日 + 冷启动回填最近 6 个交易日) + 深交所最新 (fund_etf_scale_szse)。
+    只保留能归入 17 类宽基的成员 ETF (按基金简称映射, 见 categorize_etf)。
+    写入 cache["shares"][code][date] = 份额(份), 保留最近 30 天。
+    返回 (members_by_cat {类别: [代码]}, today_shares {code: 份额})。
+    注意: 深交所无历史份额接口, 首日深交所成员只有当日份额、算不出净申购, 次日才有完整数据。"""
+    shares_cache = cache.setdefault("shares", {})
+    today_shares = {}
+    members_by_cat = {}
+    rep_sh = [c for _, c in SUB_TARGETS if c.startswith("5")]
+    need_backfill = any(len(shares_cache.get(c, {})) < 2 for c in rep_sh)
+    sse_dates = [d.replace("-", "") for d in trading_days[-6:]] if need_backfill else [latest_date.replace("-", "")]
+    for d8 in sse_dates:
+        try:
+            df = fetch_with_retry(ak.fund_etf_scale_sse, date=d8)
+        except Exception as e:
+            print(f"[WARN] 上交所份额 {d8} 拉取失败: {e}")
+            continue
+        if df is None or len(df) == 0:
+            continue
+        dstr = f"{d8[:4]}-{d8[4:6]}-{d8[6:]}"
+        n = 0
+        for _, r in df.iterrows():
+            code = str(r["基金代码"])
+            cat = categorize_etf(str(r["基金简称"]))
+            if cat is None:
+                continue
+            try:
+                sh = float(r["基金份额"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            shares_cache.setdefault(code, {})[dstr] = sh
+            if dstr == latest_date:
+                members_by_cat.setdefault(cat, []).append(code)
+                today_shares[code] = sh
+            n += 1
+        print(f"[INFO] 上交所份额 {dstr}: {n} 只成员 ETF")
+    # 深交所: 只有最新 (无日期参数), 按当日记
+    try:
+        df = fetch_with_retry(ak.fund_etf_scale_szse)
+        if df is not None and len(df) > 0:
+            n = 0
+            for _, r in df.iterrows():
+                code = str(r["基金代码"])
+                cat = categorize_etf(str(r["基金简称"]))
+                if cat is None:
+                    continue
+                try:
+                    sh = float(r["基金份额"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                shares_cache.setdefault(code, {})[latest_date] = sh
+                members_by_cat.setdefault(cat, []).append(code)
+                today_shares[code] = sh
+                n += 1
+            print(f"[INFO] 深交所份额已更新 ({latest_date}): {n} 只成员 ETF")
+    except Exception as e:
+        print(f"[WARN] 深交所份额拉取失败: {e}")
+    # 修剪到最近 30 天
+    for code in list(shares_cache.keys()):
+        ds = sorted(shares_cache[code].keys())[-CACHE_DAYS_SUB:]
+        shares_cache[code] = {d: shares_cache[code][d] for d in ds}
+    return members_by_cat, today_shares
+
+
+def build_subscription_section(cache: dict, member_snapshot: dict, latest_date: str, members_by_cat: dict):
+    """真实申购 (全口径类别合计):
+    当日净申购 = sum over 该类成员 ETF (当日份额 - 上日份额) x 当日收盘价 (新浪快照)。
+    每日类别净申购存入 cache["subs"][类别] (保留 30 天); 5 日合计为已缓存天数的滚动和
+    (上线首日只有当日 1 天, 5 个交易日后为完整滚动值; 深交所成员首日无历史份额, 次日起计入)。
+    member_snapshot: {full_code: {"close": ...}} 当日收盘价快照。
+    返回 subs dict (当日合计/近5日合计/最强/最弱/17 类明细 + 每日净申购走势)。"""
+    shares_cache = cache.setdefault("shares", {})
+    subs_cache = cache.setdefault("subs", {})
+    items = []
+    for name, rep_code in SUB_TARGETS:
+        codes = members_by_cat.get(name, [])
+        # 当日类别净申购 (成员逐只求和)
+        net_today = 0.0
+        counted = 0
+        for code in codes:
+            sh = shares_cache.get(code, {})
+            dates = sorted(sh.keys())
+            if len(dates) < 2 or dates[-1] != latest_date:
+                continue
+            sp = member_snapshot.get(_etf_full_code(code))
+            if not sp or sp.get("close") is None:
+                continue
+            net_today += (sh[dates[-1]] - sh[dates[-2]]) * float(sp["close"]) / 1e8
+            counted += 1
+        hist = subs_cache.get(name, [])
+        if counted > 0:
+            # 写入/更新当日类别净申购
+            hist = [h for h in hist if h.get("date") != latest_date]
+            hist.append({"date": latest_date, "net_yi": round(net_today, 2)})
+            hist = sorted(hist, key=lambda h: h["date"])[-CACHE_DAYS_SUB:]
+            subs_cache[name] = hist
+        if not hist or hist[-1].get("date") != latest_date:
+            continue
+        sum5 = round(sum(h["net_yi"] for h in hist[-5:]), 2)
+        items.append({
+            "name": name,
+            "code": rep_code,
+            "today_yi": hist[-1]["net_yi"],
+            "sum5_yi": sum5,
+            "sparkline": [h["net_yi"] for h in hist],
+            "spark_dates": [h["date"] for h in hist],
+        })
+    if not items:
+        return None
+    total_today = round(sum(i["today_yi"] for i in items), 1)
+    total_5d = round(sum(i["sum5_yi"] for i in items), 1)
+    strongest = max(items, key=lambda i: i["today_yi"])
+    weakest = min(items, key=lambda i: i["today_yi"])
+    return {
+        "date": latest_date,
+        "n_etfs": len(items),
+        "total_today_yi": total_today,
+        "total_5d_yi": total_5d,
+        "avg_5d_yi": round(total_5d / 5, 1),
+        "strongest": {"name": strongest["name"], "today_yi": strongest["today_yi"], "sum5_yi": strongest["sum5_yi"]},
+        "weakest": {"name": weakest["name"], "today_yi": weakest["today_yi"], "sum5_yi": weakest["sum5_yi"]},
+        "items": items,
+    }
+
+
 def get_crowding_level(score: float) -> tuple[str, str]:
     if score >= 85:
         return "极度拥挤", "tag-hot"
@@ -388,8 +665,7 @@ def calc_index_metrics(name: str, code: str, category: str, tag: str, market_df:
 def fetch_market_data():
     cache = load_cache()
     all_index_codes = ["sh000001", "sz399001", "sz399371", "sz399370", "sh000300", "sh000905", "sh000852", "sz399006", "sh000688", "sh000016", "sh000906"]
-    all_etf_codes = ["510300", "159338", "588000", "512100", "159915", "510500", "510050", "588190"]
-    snapshot = fetch_sina_snapshot(all_index_codes + [_etf_full_code(s) for s in all_etf_codes])
+    snapshot = fetch_sina_snapshot(all_index_codes)
     ref_date = max((r["date"] for r in snapshot.values()), default=None) or date.today().strftime("%Y-%m-%d")
     print(f"[INFO] 正在拉取全市场基准数据... (参考日期 {ref_date})")
     sh_df, sh_stale = get_index_df("sh000001", cache, snapshot, ref_date)
@@ -451,119 +727,131 @@ def fetch_market_data():
                                         for t in broad_index_targets) if item]
     broad_indices = sorted(broad_indices, key=lambda x: x["crowding"], reverse=True)
 
-    print("[INFO] 正在拉取行业板块数据...")
-    industry_rows = []
+    print("[INFO] 正在拉取申万行业数据...")
+    # 一级列表 (申万官方顺序) + 二级列表 (乐咕乐股)
+    sw_level1 = []
     try:
-        ind_spot = fetch_with_retry(ak.stock_board_industry_name_ths)
-        spot_map = {row["name"]: row for _, row in ind_spot.iterrows()}
-        industry_names = list(spot_map.keys())
-        print(f"[INFO] 行业现货列表共 {len(industry_names)} 个板块")
+        df1 = fetch_with_retry(ak.index_first_info_sw)
+        for _, r in df1.iterrows():
+            code = str(r["行业代码"]).replace(".SI", "")
+            sw_level1.append((code, str(r["行业名称"])))
+        print(f"[INFO] 申万一级共 {len(sw_level1)} 个")
     except Exception as e:
-        print(f"[WARN] 行业现货列表拉取失败, 使用缓存中的行业名单: {e}")
-        spot_map = {}
-        industry_names = sorted({k.split(":", 1)[1] for k in cache["series"] if k.startswith("industry:")})
-    for b_name in industry_names:
-        try:
-            row = spot_map.get(b_name)
-            hist, ind_stale = get_industry_df(b_name, cache, latest_date)
-            if hist is None or len(hist) < 20:
-                continue
-            hist = hist.tail(250).copy()
-            hist["date"] = pd.to_datetime(hist["日期"]).dt.strftime("%Y-%m-%d")
-            m = pd.merge(hist, market[["date", "total_amount"]], on="date")
-            if len(m) < 20:
-                continue
-            m["amt_ratio"] = m["成交额"] / m["total_amount"] * 100
-            amt_ratio_now = round(float(m["amt_ratio"].iloc[-1]), 2)
-            amt_rank = calc_percentile(m["amt_ratio"], 250)
-            amt_rank_prev = calc_percentile(m["amt_ratio"].iloc[:-1], 250)
-            # 同花顺行业指数无换手率, 活跃度改用成交量相对 20 日均量的分位, 与宽基指数口径一致
-            m["vol_proxy"] = m["成交量"] / m["成交量"].rolling(20).mean()
-            turn_rank = calc_percentile(m["vol_proxy"], 250)
-            turn_rank_prev = calc_percentile(m["vol_proxy"].iloc[:-1], 250)
-            crowding = round(0.6 * amt_rank + 0.4 * turn_rank, 1)
-            crowding_prev = round(0.6 * amt_rank_prev + 0.4 * turn_rank_prev, 1)
-            crowding_diff = round(crowding - crowding_prev, 1)
-            level_text, level_cls = get_crowding_level(crowding)
-            # 同花顺名单无现货涨跌幅, 一律用收盘价计算
-            pct_chg = round((float(m["close"].iloc[-1]) / float(m["close"].iloc[-2]) - 1) * 100, 2)
-            signals = []
-            if crowding >= 85:
-                signals.append("拥挤过热")
-            if crowding_diff >= 10:
-                signals.append("快速升温")
-            if crowding <= 20:
-                signals.append("极度冷清")
-            if ind_stale:
-                signals.append("缓存兜底")
-            industry_rows.append({
-                "name": b_name,
-                "category": "行业板块",
-                "amt_yi": round(float(m["成交额"].iloc[-1]) / 1e8, 1),
-                "crowding": crowding,
-                "crowding_diff": crowding_diff,
-                "level": level_text,
-                "level_cls": level_cls,
-                "close": round(float(m["close"].iloc[-1]), 2) if "close" in m.columns else 0.0,
-                "pct_chg": pct_chg,
-                "amt_ratio": amt_ratio_now,
-                "amt_rank": amt_rank,
-                "rank_diff": round(amt_rank - amt_rank_prev, 1),
-                "turn_rank": turn_rank,
-                "signals": signals,
-                "top_stock": row["领涨股票"] if row is not None and "领涨股票" in row else "-",
-            })
-        except Exception as e:
-            print(f"[WARN] 行业 {b_name} 跳过: {e}")
-            continue
-        finally:
-            time.sleep(0.5)
-    industry_rows = sorted(industry_rows, key=lambda x: x["crowding"], reverse=True)
+        print(f"[WARN] 申万一级列表拉取失败, 使用缓存: {e}")
+    sw_level2 = fetch_sw_level2()
+    if not sw_level1 and not sw_level2:
+        cached_sw = sorted({k.split(":", 1)[1] for k in cache["series"] if k.startswith("sw:")})
+        print(f"[WARN] 申万名单均拉取失败, 使用缓存中的 {len(cached_sw)} 个代码")
+        sw_level1 = [(c, c) for c in cached_sw]
+    spot_map = fetch_sw_spot()
 
-    print("[INFO] 正在拉取宽基ETF资金趋势...")
-    etf_cards = []
-    etf_targets = [
-        ("沪深300ETF", "510300"),
-        ("中证A500ETF", "159338"),
-        ("科创50ETF", "588000"),
-        ("中证1000ETF", "512100"),
-        ("创业板ETF", "159915"),
-        ("中证500ETF", "510500"),
-        ("上证50ETF", "510050"),
-        ("科创100ETF", "588190"),
-    ]
-    for etf_name, symbol in etf_targets:
+    def calc_sw_row(code, name, depth, parent):
+        hist, stale = get_sw_hist_df(code, cache, spot_map, latest_date)
+        if hist is None or len(hist) < 20:
+            return None
+        hist = hist.tail(250).copy()
+        hist["date"] = pd.to_datetime(hist["日期"]).dt.strftime("%Y-%m-%d")
+        m = pd.merge(hist, market[["date", "total_amount"]], on="date")
+        if len(m) < 20:
+            return None
+        m["amt_ratio"] = m["成交额"] / m["total_amount"] * 100
+        amt_ratio_now = round(float(m["amt_ratio"].iloc[-1]), 2)
+        amt_rank = calc_percentile(m["amt_ratio"], 250)
+        amt_rank_prev = calc_percentile(m["amt_ratio"].iloc[:-1], 250)
+        m["vol_proxy"] = m["成交量"] / m["成交量"].rolling(20).mean()
+        turn_rank = calc_percentile(m["vol_proxy"], 250)
+        turn_rank_prev = calc_percentile(m["vol_proxy"].iloc[:-1], 250)
+        crowding = round(0.6 * amt_rank + 0.4 * turn_rank, 1)
+        crowding_prev = round(0.6 * amt_rank_prev + 0.4 * turn_rank_prev, 1)
+        crowding_diff = round(crowding - crowding_prev, 1)
+        level_text, level_cls = get_crowding_level(crowding)
+        pct_chg = round((float(m["close"].iloc[-1]) / float(m["close"].iloc[-2]) - 1) * 100, 2)
+        signals = []
+        if crowding >= 85:
+            signals.append("拥挤过热")
+        if crowding_diff >= 10:
+            signals.append("快速升温")
+        if crowding <= 20:
+            signals.append("极度冷清")
+        if stale:
+            signals.append("缓存兜底")
+        return {
+            "name": name,
+            "code": code,
+            "depth": depth,
+            "parent": parent,
+            "category": parent if depth == 2 else name,
+            "amt_yi": round(float(m["成交额"].iloc[-1]) / 1e8, 1),
+            "crowding": crowding,
+            "crowding_diff": crowding_diff,
+            "level": level_text,
+            "level_cls": level_cls,
+            "close": round(float(m["close"].iloc[-1]), 2),
+            "pct_chg": pct_chg,
+            "amt_ratio": amt_ratio_now,
+            "amt_rank": amt_rank,
+            "rank_diff": round(amt_rank - amt_rank_prev, 1),
+            "turn_rank": turn_rank,
+            "signals": signals,
+        }
+
+    level1_rows = {}
+    for code, name in sw_level1:
         try:
-            ehist, etf_stale = get_etf_df(symbol, cache, snapshot, latest_date)
-            if ehist is None or len(ehist) < 2:
-                continue
-            ehist = ehist.tail(15)
-            closes = ehist["收盘"].tolist()
-            vols = ehist["成交额"].tolist()
-            flows = [round((closes[i] / closes[i - 1] - 1) * 100 * vols[i] / 1e8, 2) for i in range(1, len(closes))]
-            total_flow = round(sum(flows), 2)
-            avg_flow = round(sum(flows) / len(flows), 2) if flows else 0.0
-            pct_chg_5d = round((closes[-1] / closes[-5] - 1) * 100, 2) if len(closes) >= 5 else 0.0
-            pct_chg_1d = round((closes[-1] / closes[-2] - 1) * 100, 2)
-            amt_1d = round(vols[-1] / 1e8, 1)
-            etf_cards.append({
-                "name": etf_name,
-                "code": symbol,
-                "close": round(float(closes[-1]), 3),
-                "pct_chg": pct_chg_1d,
-                "pct_chg_5d": pct_chg_5d,
-                "amt": amt_1d,
-                "flow": total_flow,
-                "avg_flow": avg_flow,
-                "today": round(flows[-1], 2) if flows else 0.0,
-                "sum5": round(sum(flows[-5:]), 2) if flows else 0.0,
-                "spark": [round(float(c), 3) for c in closes],
-                "sparkline": [round(float(c), 3) for c in closes],
-                "stale": etf_stale,
-            })
+            row = calc_sw_row(code, name, 1, "")
+            if row:
+                level1_rows[code] = row
         except Exception as e:
-            print(f"[WARN] ETF {etf_name} 跳过: {e}")
+            print(f"[WARN] 申万一级 {name} 跳过: {e}")
+    l2_by_parent = {}
+    for code, name, parent in sw_level2:
+        l2_by_parent.setdefault(parent, []).append((code, name))
+    all_l2_rows = []
+    sw_groups = []
+    seen_l2 = set()
+    for code, name in sw_level1:
+        child_rows = []
+        for c2, n2 in l2_by_parent.get(name, []):
+            try:
+                row = calc_sw_row(c2, n2, 2, name)
+                if row:
+                    child_rows.append(row)
+                    seen_l2.add(c2)
+            except Exception as e:
+                print(f"[WARN] 申万二级 {n2} 跳过: {e}")
+        child_rows = sorted(child_rows, key=lambda x: x["crowding"], reverse=True)
+        all_l2_rows.extend(child_rows)
+        l1_row = level1_rows.get(code)
+        if l1_row or child_rows:
+            sw_groups.append({"name": name, "code": code, "row": l1_row, "children": child_rows})
+    # 父一级不在名单中的孤儿二级: 单独成组
+    for code, name, parent in sw_level2:
+        if code in seen_l2:
             continue
+        try:
+            row = calc_sw_row(code, name, 2, parent)
+        except Exception as e:
+            print(f"[WARN] 申万二级 {name} 跳过: {e}")
+            continue
+        if row:
+            all_l2_rows.append(row)
+            sw_groups.append({"name": parent or name, "code": code, "row": None, "children": [row]})
+    industry_rows = sorted(all_l2_rows, key=lambda x: x["crowding"], reverse=True)
+    if not industry_rows:
+        industry_rows = sorted(level1_rows.values(), key=lambda x: x["crowding"], reverse=True)
+    print(f"[INFO] 申万行业: {len(sw_groups)} 个一级组, {len(all_l2_rows)} 个二级行业")
+
+    print("[INFO] 正在拉取宽基ETF真实申购 (全口径类别合计)...")
+    trading_days = market["date"].tolist()
+    members_by_cat, _today_shares = fetch_etf_shares(cache, trading_days, latest_date)
+    # 成员 ETF 当日收盘价 (新浪快照批量, 用于净申购 = 份额变化 x 收盘价)
+    member_codes = sorted({c for codes in members_by_cat.values() for c in codes})
+    member_snapshot = fetch_sina_snapshot([_etf_full_code(c) for c in member_codes]) if member_codes else {}
+    subs = build_subscription_section(cache, member_snapshot, latest_date, members_by_cat)
+    if subs is None:
+        print("[WARN] 真实申购数据暂不可用 (份额/收盘价缺失)")
+        subs = {"date": latest_date, "n_etfs": 0, "total_today_yi": 0.0, "total_5d_yi": 0.0,
+                "avg_5d_yi": 0.0, "strongest": None, "weakest": None, "items": []}
 
     save_cache(cache)
     return {
@@ -578,7 +866,8 @@ def fetch_market_data():
         },
         "broad_indices": broad_indices,
         "industries": industry_rows,
-        "etfs": etf_cards,
+        "sw_groups": sw_groups,
+        "subs": subs,
         "cache_meta": {"series": len(cache["series"]), "updated_at": cache.get("updated_at", "")},
     }
 
@@ -594,6 +883,9 @@ def build_mobile_summary(data: dict, pages_url: str = "") -> str:
         f"\u4e24\u5e02\u6210\u4ea4\uff1a{data['total_amt_yi']} \u4ebf",
         f"\u98ce\u683c\u5bf9\u7167\uff1a{data['style'].get('verdict', '风格对照数据暂缺')}",
     ]
+    subs = data.get("subs") or {}
+    if subs.get("n_etfs"):
+        lines.append(f"\u5bbd\u57fa\u7533\u8d2d\uff1a\u5f53\u65e5\u5408\u8ba1 {subs['total_today_yi']} \u4ebf (\u8fd15\u65e5 {subs['total_5d_yi']} \u4ebf)")
 
     if hot_top3:
         lines.append("\u62e5\u6324\u5ea6\u6700\u9ad8 TOP3\uff1a" + "\u3001".join(f"{x['name']}({x['crowding']})" for x in hot_top3))
@@ -725,11 +1017,14 @@ tr:hover {{ background: #f9fafb;}}
 {''.join(f'<div class="rank-row"><span>{r["name"]}</span><b>{r["amt_rank"]}%</b></div>' for r in top_low) or '<div class="sub-text">行业数据暂不可用（数据源限流，恢复后自动补全）</div>'}
 </div>
 </div>
-<div class="section-title">三、核心宽基 ETF 资金动向（近 10 日趋势）</div>
-<div class="grid-4" id="etf-grid"></div>
-<div class="section-title">四、全量明细（点击表头全局排序）</div>
+<div class="section-title">三、宽基 ETF 真实申购（份额变化 × 收盘价）</div>
+<div id="sub-section"></div>
+<div class="section-title">四、全量明细（申万一级/二级分层，点击表头排序）</div>
 <div class="toolbar">
-<input class="search" id="searchInput" placeholder="搜索指数或行业名称..." oninput="filterTable()">
+<input class="search" id="searchInput" placeholder="搜索行业名称..." oninput="filterTable()">
+<select id="catFilter" onchange="filterTable()" style="padding:7px 10px;border:1px solid #d0d5dd;border-radius:6px;font-size:13px;">
+<option value="">全部大类</option>
+</select>
 <div class="legend">
 <div class="color-bar"></div>
 <span>分位色阶：绿(冷) → 黄 → 红(热)</span>
@@ -756,6 +1051,7 @@ tr:hover {{ background: #f9fafb;}}
 <tbody id="tableBody"></tbody>
 </table>
 </div>
+<div class="sub-text" style="margin-top:8px;">默认按申万一级行业官方顺序排列，组内按拥挤度降序 ｜ 层级视图：点击一级行展开/收起二级行业 ｜ 申万口径：申万宏源官网指数 + 乐咕乐股分类</div>
 </div>
 <script>
 const RAW_DATA = {json.dumps(data, ensure_ascii=False)};
@@ -806,11 +1102,27 @@ function renderStyleSection() {{
       ${{subsHtml || '<div class="sub-text">暂无辅助指数数据</div>'}}
     </div>`;
 }}
-function renderETFs() {{
-  const grid = document.getElementById('etf-grid');
-  (RAW_DATA.etfs || []).forEach(item => {{
-    const cls = (item.today ?? 0) >= 0 ? 'pos' : 'neg';
-    const sign = (item.today ?? 0) >= 0 ? '+' : '';
+function renderSubs() {{
+  const el = document.getElementById('sub-section');
+  const subs = RAW_DATA.subs || {{}};
+  const items = subs.items || [];
+  if (!items.length) {{
+    el.innerHTML = '<div class="card"><div class="sub-text">申购数据暂不可用（ETF 份额数据源限流或缺失，恢复后自动补全）</div></div>';
+    return;
+  }}
+  const st = subs.strongest || {{}};
+  const wk = subs.weakest || {{}};
+  const sgn = v => (v == null ? '' : (v >= 0 ? '+' : '') + v);
+  const sumHtml = `
+    <div class="grid-4" style="margin-bottom:12px;">
+      <div class="card"><h3>${{subs.date}} 合计净申购</h3><div class="etf-val ${{subs.total_today_yi >= 0 ? 'pos' : 'neg'}}">${{sgn(subs.total_today_yi)}} <span style="font-size:12px;font-weight:400;">亿</span></div><div class="sub-text">${{subs.n_etfs}} 类宽基合计</div></div>
+      <div class="card"><h3>近 5 日合计</h3><div class="etf-val">${{sgn(subs.total_5d_yi)}} <span style="font-size:12px;font-weight:400;">亿</span></div><div class="sub-text">日均 ${{sgn(subs.avg_5d_yi)}} 亿</div></div>
+      <div class="card"><h3>当日最强</h3><div class="etf-val pos">${{st.name || '-'}} ${{sgn(st.today_yi)}} <span style="font-size:12px;font-weight:400;">亿</span></div><div class="sub-text">5日累计 ${{sgn(st.sum5_yi)}} 亿</div></div>
+      <div class="card"><h3>当日最弱</h3><div class="etf-val neg">${{wk.name || '-'}} ${{sgn(wk.today_yi)}} <span style="font-size:12px;font-weight:400;">亿</span></div><div class="sub-text">5日累计 ${{sgn(wk.sum5_yi)}} 亿</div></div>
+    </div>`;
+  let cards = '';
+  items.forEach(item => {{
+    const cls = (item.today_yi ?? 0) >= 0 ? 'pos' : 'neg';
     const pts = item.sparkline || [];
     const min = pts.length ? Math.min(...pts) : 0;
     const max = pts.length ? Math.max(...pts) : 1;
@@ -818,71 +1130,147 @@ function renderETFs() {{
     const poly = pts.length > 1
       ? pts.map((v, i) => `${{(i/(pts.length-1))*120}},${{28 - ((v-min)/range)*24}}`).join(' ')
       : '0,14 120,14';
-    const stroke = (item.today ?? 0) >= 0 ? '#d92d20' : '#079455';
-    grid.innerHTML += `
+    const stroke = (item.today_yi ?? 0) >= 0 ? '#d92d20' : '#079455';
+    cards += `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <b>${{item.name}}</b>
-          <span class="sub-text">5日 ${{(item.sum5 ?? 0) >= 0 ? '+' : ''}}${{item.sum5 ?? 0}}亿</span>
+          <span class="sub-text">5日 ${{sgn(item.sum5_yi)}}亿</span>
         </div>
-        <div class="etf-val ${{cls}}">${{sign}}${{item.today ?? 0}} <span style="font-size:12px;font-weight:400;">亿</span></div>
+        <div class="etf-val ${{cls}}">${{sgn(item.today_yi)}} <span style="font-size:12px;font-weight:400;">亿</span></div>
         <svg width="100%" height="32" viewBox="0 0 120 32" preserveAspectRatio="none">
           <polyline fill="none" stroke="${{stroke}}" stroke-width="2" points="${{poly}}" />
         </svg>
       </div>`;
   }});
+  el.innerHTML = sumHtml + '<div class="grid-4">' + cards + '</div>';
 }}
-function renderRows(rows) {{
+// ---- 申万分层明细表 ----
+const SW_GROUPS = (() => {{
+  const gs = (RAW_DATA.sw_groups || []).map(g => ({{name: g.name, code: g.code, row: g.row || null, children: g.children || []}}));
+  const broad = (RAW_DATA.broad_indices || []).map(r => ({{...r, depth: 0, parent: '', category: r.category}}));
+  if (broad.length) gs.unshift({{name: '宽基指数', code: '__broad__', row: null, children: broad}});
+  return gs;
+}})();
+let swExpanded = new Set();
+if (SW_GROUPS.length) {{
+  swExpanded.add(SW_GROUPS[0].code);
+  if (SW_GROUPS.find(g => g.code === '__broad__')) swExpanded.add('__broad__');
+}}
+let swSortKey = null, swSortAsc = false;
+function rowHtml(r, indent) {{
+  const barColor = r.crowding >= 70 ? '#cf1322' : (r.crowding >= 40 ? '#d48806' : '#389e0d');
+  const diffCls = r.crowding_diff >= 0 ? 'pos' : 'neg';
+  const chgCls = r.pct_chg >= 0 ? 'pos' : 'neg';
+  const rDiffCls = r.rank_diff >= 0 ? 'pos' : 'neg';
+  const sigHtml = (r.signals || []).map(s => `<span class="sig-pill">${{s}}</span>`).join('');
+  const nameCell = indent ? `<span style="padding-left:22px;">└ ${{r.name}}</span>` : `<b>${{r.name}}</b>`;
+  return `<tr>
+    <td>${{nameCell}}</td>
+    <td><span class="badge tag-neutral">${{r.category}}</span></td>
+    <td><div class="bar-box"><div class="mini-bar"><div class="mini-fill" style="width:${{r.crowding}}%;background:${{barColor}}"></div></div><b style="color:${{barColor}}">${{r.crowding.toFixed(1)}}</b></div></td>
+    <td class="${{diffCls}}">${{r.crowding_diff >= 0 ? '+' : ''}}${{r.crowding_diff.toFixed(1)}}</td>
+    <td><span class="badge ${{r.level_cls}}">${{r.level}}</span></td>
+    <td class="${{chgCls}}">${{r.pct_chg >= 0 ? '+' : ''}}${{r.pct_chg.toFixed(2)}}%</td>
+    <td>${{r.amt_yi.toFixed(1)}}</td>
+    <td>${{r.amt_ratio.toFixed(2)}}%</td>
+    <td style="background:${{heatColor(r.amt_rank)}};font-weight:600;">${{r.amt_rank.toFixed(1)}}%</td>
+    <td class="${{rDiffCls}}">${{r.rank_diff >= 0 ? '+' : ''}}${{r.rank_diff.toFixed(1)}}</td>
+    <td style="background:${{heatColor(r.turn_rank)}};">${{r.turn_rank.toFixed(1)}}%</td>
+    <td style="text-align:left;">${{sigHtml}}</td>
+  </tr>`;
+}}
+function groupHeaderHtml(g) {{
+  const open = swExpanded.has(g.code);
+  const arrow = open ? '▼' : '▶';
+  const n = (g.children || []).length;
+  if (!g.row) {{
+    return `<tr style="background:#f8f9fb;cursor:pointer;" onclick="toggleGroup('${{g.code}}')">
+      <td><b>${{arrow}} ${{g.name}}</b> <span class="sub-text">(${{n}} 个)</span></td>
+      <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+    </tr>`;
+  }}
+  const r = g.row;
+  const barColor = r.crowding >= 70 ? '#cf1322' : (r.crowding >= 40 ? '#d48806' : '#389e0d');
+  const diffCls = r.crowding_diff >= 0 ? 'pos' : 'neg';
+  const chgCls = r.pct_chg >= 0 ? 'pos' : 'neg';
+  const rDiffCls = r.rank_diff >= 0 ? 'pos' : 'neg';
+  const sigHtml = (r.signals || []).map(s => `<span class="sig-pill">${{s}}</span>`).join('');
+  return `<tr style="background:#f8f9fb;cursor:pointer;" onclick="toggleGroup('${{g.code}}')">
+    <td><b>${{arrow}} ${{r.name}}</b> <span class="sub-text">(${{n}} 个二级)</span></td>
+    <td><span class="badge tag-neutral">${{r.category}}</span></td>
+    <td><div class="bar-box"><div class="mini-bar"><div class="mini-fill" style="width:${{r.crowding}}%;background:${{barColor}}"></div></div><b style="color:${{barColor}}">${{r.crowding.toFixed(1)}}</b></div></td>
+    <td class="${{diffCls}}">${{r.crowding_diff >= 0 ? '+' : ''}}${{r.crowding_diff.toFixed(1)}}</td>
+    <td><span class="badge ${{r.level_cls}}">${{r.level}}</span></td>
+    <td class="${{chgCls}}">${{r.pct_chg >= 0 ? '+' : ''}}${{r.pct_chg.toFixed(2)}}%</td>
+    <td>${{r.amt_yi.toFixed(1)}}</td>
+    <td>${{r.amt_ratio.toFixed(2)}}%</td>
+    <td style="background:${{heatColor(r.amt_rank)}};font-weight:600;">${{r.amt_rank.toFixed(1)}}%</td>
+    <td class="${{rDiffCls}}">${{r.rank_diff >= 0 ? '+' : ''}}${{r.rank_diff.toFixed(1)}}</td>
+    <td style="background:${{heatColor(r.turn_rank)}};">${{r.turn_rank.toFixed(1)}}%</td>
+    <td style="text-align:left;">${{sigHtml}}</td>
+  </tr>`;
+}}
+function renderSWTable() {{
   const tbody = document.getElementById('tableBody');
-  tbody.innerHTML = '';
-  rows.forEach(r => {{
-    const barColor = r.crowding >= 70 ? '#cf1322' : (r.crowding >= 40 ? '#d48806' : '#389e0d');
-    const diffCls = r.crowding_diff >= 0 ? 'pos' : 'neg';
-    const chgCls = r.pct_chg >= 0 ? 'pos' : 'neg';
-    const rDiffCls = r.rank_diff >= 0 ? 'pos' : 'neg';
-    const sigHtml = (r.signals || []).map(s => `<span class="sig-pill">${{s}}</span>`).join('');
-    tbody.innerHTML += `
-      <tr>
-        <td><b>${{r.name}}</b></td>
-        <td><span class="badge tag-neutral">${{r.category}}</span></td>
-        <td>
-          <div class="bar-box">
-            <div class="mini-bar"><div class="mini-fill" style="width:${{r.crowding}}%;background:${{barColor}}"></div></div>
-            <b style="color:${{barColor}}">${{r.crowding.toFixed(1)}}</b>
-          </div>
-        </td>
-        <td class="${{diffCls}}">${{r.crowding_diff >= 0 ? '+' : ''}}${{r.crowding_diff.toFixed(1)}}</td>
-        <td><span class="badge ${{r.level_cls}}">${{r.level}}</span></td>
-        <td class="${{chgCls}}">${{r.pct_chg >= 0 ? '+' : ''}}${{r.pct_chg.toFixed(2)}}%</td>
-        <td>${{r.amt_yi.toFixed(1)}}</td>
-        <td>${{r.amt_ratio.toFixed(2)}}%</td>
-        <td style="background:${{heatColor(r.amt_rank)}};font-weight:600;">${{r.amt_rank.toFixed(1)}}%</td>
-        <td class="${{rDiffCls}}">${{r.rank_diff >= 0 ? '+' : ''}}${{r.rank_diff.toFixed(1)}}</td>
-        <td style="background:${{heatColor(r.turn_rank)}};">${{r.turn_rank.toFixed(1)}}%</td>
-        <td style="text-align:left;">${{sigHtml}}</td>
-      </tr>`;
+  const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+  const cat = document.getElementById('catFilter').value || '';
+  let groups = SW_GROUPS.filter(g => !cat || g.name === cat);
+  if (swSortKey) {{
+    const key = swSortKey;
+    const cmp = (a, b) => {{
+      const va = a == null ? null : a[key], vb = b == null ? null : b[key];
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      if (typeof va === 'string') return swSortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+      return swSortAsc ? va - vb : vb - va;
+    }};
+    groups = [...groups].sort((ga, gb) => cmp(ga.row, gb.row));
+    groups = groups.map(g => ({{...g, children: [...g.children].sort(cmp)}}));
+  }}
+  let html = '';
+  groups.forEach(g => {{
+    let children = g.children || [];
+    let showGroup = true;
+    if (q) {{
+      const gMatch = g.name.toLowerCase().includes(q) || (g.row && g.row.name.toLowerCase().includes(q));
+      children = children.filter(c => c.name.toLowerCase().includes(q) || (c.category || '').toLowerCase().includes(q));
+      showGroup = gMatch || children.length > 0;
+      if (gMatch && !children.length) children = g.children || [];
+    }}
+    if (!showGroup) return;
+    html += groupHeaderHtml(g);
+    const open = swExpanded.has(g.code) || !!q;
+    if (open) {{
+      children.forEach(c => {{ html += rowHtml(c, true); }});
+    }}
   }});
+  tbody.innerHTML = html || '<tr><td colspan="12" style="text-align:center;color:#86909c;">暂无匹配数据</td></tr>';
 }}
-let allRows = [...(RAW_DATA.broad_indices || []), ...(RAW_DATA.industries || [])];
-let sortAsc = false;
-function filterTable() {{
-  const q = document.getElementById('searchInput').value.trim().toLowerCase();
-  const filtered = allRows.filter(r => r.name.toLowerCase().includes(q) || r.category.toLowerCase().includes(q));
-  renderRows(filtered);
+function toggleGroup(code) {{
+  if (swExpanded.has(code)) swExpanded.delete(code); else swExpanded.add(code);
+  renderSWTable();
 }}
+function filterTable() {{ renderSWTable(); }}
 function sortTable(colIdx) {{
   const keys = ['name', 'category', 'crowding', 'crowding_diff', 'level', 'pct_chg', 'amt_yi', 'amt_ratio', 'amt_rank', 'rank_diff', 'turn_rank'];
   const key = keys[colIdx];
-  sortAsc = !sortAsc;
-  allRows.sort((a, b) => {{
-    if (typeof a[key] === 'string') return sortAsc ? a[key].localeCompare(b[key]) : b[key].localeCompare(a[key]);
-    return sortAsc ? a[key] - b[key] : b[key] - a[key];
-  }});
-  filterTable();
+  if (swSortKey === key) swSortAsc = !swSortAsc;
+  else {{ swSortKey = key; swSortAsc = false; }}
+  renderSWTable();
 }}
+(function fillCatFilter() {{
+  const sel = document.getElementById('catFilter');
+  SW_GROUPS.forEach(g => {{
+    const opt = document.createElement('option');
+    opt.value = g.name; opt.textContent = g.name;
+    sel.appendChild(opt);
+  }});
+}})();
 renderStyleSection();
-renderETFs();
-renderRows(allRows);
+renderSubs();
+renderSWTable();
 </script>
 </body>
 </html>"""
