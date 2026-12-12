@@ -754,7 +754,9 @@ def fetch_market_data():
         m = pd.merge(hist, market[["date", "total_amount"]], on="date")
         if len(m) < 20:
             return None
-        m["amt_ratio"] = m["成交额"] / m["total_amount"] * 100
+        # 申万成交额单位为亿元 (bargainsum; 31 个一级合计约等于两市成交额已验证),
+        # 两市 total_amount 单位为元, 故 amt_ratio 须先把亿元换算成元; amt_yi 即为亿元数本身。
+        m["amt_ratio"] = m["成交额"] * 1e8 / m["total_amount"] * 100
         amt_ratio_now = round(float(m["amt_ratio"].iloc[-1]), 2)
         amt_rank = calc_percentile(m["amt_ratio"], 250)
         amt_rank_prev = calc_percentile(m["amt_ratio"].iloc[:-1], 250)
@@ -781,7 +783,7 @@ def fetch_market_data():
             "depth": depth,
             "parent": parent,
             "category": parent if depth == 2 else name,
-            "amt_yi": round(float(m["成交额"].iloc[-1]) / 1e8, 1),
+            "amt_yi": round(float(m["成交额"].iloc[-1]), 1),  # 申万成交额已为亿元, 不再除 1e8
             "crowding": crowding,
             "crowding_diff": crowding_diff,
             "level": level_text,
