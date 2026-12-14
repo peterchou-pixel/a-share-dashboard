@@ -1034,8 +1034,83 @@ def build_live_snapshot(snapshot, spot_map, sw_level1):
     }
 
 
+# 宽基实时拉取 JS: 页面打开时用 <script> 标签拉腾讯行情 (跨域可执行, 返回 v_<code> 全局变量),
+# 更新宽基 11 行 + 头部时间/状态/两市成交额, 每 30 秒刷新。拉取失败静默保留服务端渲染值。
+# 申万一级无实时接口, 不在此列, 保持服务端快照。__CODES__ 由 render 时注入代码列表。
+_SNAPSHOT_LIVE_JS = """
+<script>
+(function () {
+  var CODES = __CODES__;
+  function fmtTime(t) {  // YYYYMMDDHHMMSS -> YYYY-MM-DD HH:MM:SS
+    return t.slice(0, 4) + '-' + t.slice(4, 6) + '-' + t.slice(6, 8) + ' ' +
+           t.slice(8, 10) + ':' + t.slice(10, 12) + ':' + t.slice(12, 14);
+  }
+  function statusOf(t) {  // 与服务端 _trading_status 同口径, 按行情时间判断
+    var d = new Date(+t.slice(0, 4), +t.slice(4, 6) - 1, +t.slice(6, 8));
+    if (d.getDay() === 0 || d.getDay() === 6) return '已收盘';
+    var mins = (+t.slice(8, 10)) * 60 + (+t.slice(10, 12));
+    if ((mins >= 570 && mins < 690) || (mins >= 780 && mins < 900)) return '交易中';
+    if (mins >= 690 && mins < 780) return '午间休市';
+    return '已收盘';
+  }
+  function apply() {
+    var amtByCode = {}, headTime = null;
+    CODES.forEach(function (code) {
+      try {
+        var raw = window['v_' + code];
+        if (typeof raw !== 'string') return;
+        var f = raw.split('~');
+        if (f.length <= 37) return;
+        var price = parseFloat(f[3]), pct = parseFloat(f[32]), amtWan = parseFloat(f[37]);
+        var t = f[30];
+        if (!(price > 0) || !isFinite(pct) || !(amtWan >= 0) || !/^\\d{14}$/.test(t)) return;
+        amtByCode[code] = amtWan / 10000;  // 万元 -> 亿元
+        if (code === 'sh000001' || !headTime) headTime = t;
+        var row = document.querySelector('tr[data-code="' + code + '"]');
+        if (!row) return;
+        var cPrice = row.querySelector('[data-field="price"]');
+        var cPct = row.querySelector('[data-field="pct"]');
+        var cAmt = row.querySelector('[data-field="amt"]');
+        if (cPrice) cPrice.textContent = price.toFixed(2);
+        if (cPct) cPct.innerHTML = '<span class="' + (pct >= 0 ? 'pos' : 'neg') + '">' +
+                                   (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%</span>';
+        if (cAmt) cAmt.textContent = (amtWan / 10000).toFixed(1);
+      } catch (e) { /* 单行异常保留服务端值 */ }
+    });
+    try {
+      if (headTime) {
+        var elT = document.getElementById('snap-live-time');
+        var elD = document.getElementById('snap-data-date');
+        var elS = document.getElementById('snap-status');
+        if (elT) elT.textContent = fmtTime(headTime);
+        if (elD) elD.textContent = headTime.slice(0, 4) + '-' + headTime.slice(4, 6) + '-' + headTime.slice(6, 8);
+        if (elS) elS.textContent = statusOf(headTime);
+      }
+      if (amtByCode['sh000001'] != null && amtByCode['sz399001'] != null) {
+        var elA = document.getElementById('snap-total-amt');
+        if (elA) elA.textContent = (amtByCode['sh000001'] + amtByCode['sz399001']).toFixed(1) + ' 亿';
+      }
+    } catch (e) { /* 头部异常保留服务端值 */ }
+  }
+  function refresh() {
+    try {
+      var s = document.createElement('script');
+      s.charset = 'gbk';
+      s.src = 'https://qt.gtimg.cn/q=' + CODES.join(',') + '&_=' + Date.now();
+      s.onload = function () { try { apply(); } catch (e) {} s.remove(); };
+      s.onerror = function () { s.remove(); };  // 拉取失败保留服务端值, 不报错
+      document.head.appendChild(s);
+    } catch (e) { /* 静默 */ }
+  }
+  refresh();
+  setInterval(refresh, 30000);
+})();
+</script>"""
+
+
 def render_snapshot_section(snapshot):
-    """盘中快照 HTML 片段 (含起止标记, 供 snapshot_intraday.py 原地替换)。"""
+    """盘中快照 HTML 片段 (含起止标记, 供 snapshot_intraday.py 原地替换)。
+    宽基 11 行为服务端渲染兜底值 + 页面 JS 拉腾讯行情实时覆盖; 申万 31 行为服务端快照。"""
     if not snapshot:
         inner = '<div class="card"><div class="sub-text">盘中快照暂不可用（行情源未返回，稍后自动恢复）</div></div>'
         return "<!-- SNAPSHOT-START -->\n" + inner + "\n<!-- SNAPSHOT-END -->"
@@ -1047,7 +1122,10 @@ def render_snapshot_section(snapshot):
         return f'<span class="{cls}">{pct:+.2f}%</span>'
 
     broad_rows = "".join(
-        f'<tr><td><b>{b["name"]}</b></td><td>{b["price"]}</td><td>{_chg_cell(b["pct_chg"])}</td><td>{b["amt_yi"]}</td></tr>'
+        f'<tr data-code="{b["code"]}"><td><b>{b["name"]}</b></td>'
+        f'<td data-field="price">{b["price"]}</td>'
+        f'<td data-field="pct">{_chg_cell(b["pct_chg"])}</td>'
+        f'<td data-field="amt">{b["amt_yi"]}</td></tr>'
         for b in snapshot["broad"]
     )
     if snapshot["sw_l1"]:
@@ -1057,19 +1135,22 @@ def render_snapshot_section(snapshot):
         )
     else:
         sw_rows = '<tr><td colspan="4" style="text-align:center;color:#86909c;">申万现货暂不可用，稍后自动恢复</td></tr>'
+    live_js = _SNAPSHOT_LIVE_JS.replace(
+        "__CODES__", json.dumps([c for _, c in SNAPSHOT_BROAD_ORDER]))
     inner = f'''<div class="snap-head">
-<span class="meta-line">快照时间 <b>{snapshot["updated_at"]}</b> · {snapshot["status"]} · 行情日期 {snapshot["data_date"]} · 两市成交额 <b>{snapshot["total_amt_yi"]} 亿</b>（截至快照）</span>
+<span class="meta-line">宽基实时 <b id="snap-live-time">{snapshot["updated_at"]}</b> · <span id="snap-status">{snapshot["status"]}</span> · 行情日期 <span id="snap-data-date">{snapshot["data_date"]}</span> · 两市成交额 <b id="snap-total-amt">{snapshot["total_amt_yi"]} 亿</b>（腾讯实时）</span>
 <button class="refresh-btn" onclick="location.reload()">刷新</button>
 </div>
 <div class="grid-2">
-<div class="card"><h3>宽基指数（实时）</h3>
+<div class="card"><h3>宽基指数（实时 · 腾讯）</h3>
 <table class="snap-table"><thead><tr><th>指数</th><th>最新价</th><th>涨跌幅</th><th>成交额(亿)</th></tr></thead><tbody>{broad_rows}</tbody></table>
 </div>
-<div class="card"><h3>申万一级（实时 · 按涨跌幅排序）</h3>
+<div class="card"><h3>申万一级（服务端快照 · 按涨跌幅排序）</h3>
+<div class="sub-text">快照时间 {snapshot["updated_at"]}，非实时</div>
 <table class="snap-table"><thead><tr><th>行业</th><th>最新价</th><th>涨跌幅</th><th>成交额(亿)</th></tr></thead><tbody>{sw_rows}</tbody></table>
 </div>
 </div>
-<div class="sub-text" style="margin-top:8px;">仅供盘中参考：价格与成交额为实时快照；拥挤度分位与申购仍以收盘数据为准。交易时段本页每 5 分钟自动刷新。</div>'''
+<div class="sub-text" style="margin-top:8px;">仅供盘中参考：宽基为腾讯实时行情（打开页面即更新、每 30 秒刷新）；申万一级为服务端快照，非实时；拥挤度分位与申购仍以收盘数据为准。交易时段本页每 5 分钟自动刷新。</div>{live_js}'''
     return "<!-- SNAPSHOT-START -->\n" + inner + "\n<!-- SNAPSHOT-END -->"
 
 
